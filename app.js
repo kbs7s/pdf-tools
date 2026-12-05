@@ -211,6 +211,7 @@ const ICONS = {
   pdf2word: ic('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/><path d="m7.5 12 1.5 6 2-4 2 4 1.5-6"/>'),
   pdf2excel: ic('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/><path d="M8 12h8v6H8zM12 12v6M8 15h8"/>'),
   pdf2ppt: ic('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/><rect x="7.5" y="12" width="9" height="6" rx="1"/>'),
+  compare: ic('<rect x="3" y="4" width="7" height="16" rx="1"/><rect x="14" y="4" width="7" height="16" rx="1"/><path d="M5.5 9h2M16.5 9h2M5.5 13h2M16.5 13h2"/>'),
   upload: ic('<path d="M12 16V4"/><path d="m6 10 6-6 6 6"/><path d="M4 20h16"/>'),
 };
 
@@ -377,6 +378,7 @@ const TOOLS = [
   { id: 'watermark', render: toolWatermark },
   { id: 'nup', render: toolNup },
   { id: 'gray', render: toolGray },
+  { id: 'compare', render: toolCompare },
   { id: 'redact', render: toolRedact },
   { id: 'protect', render: toolProtect },
   { id: 'unlock', render: toolUnlock },
@@ -2877,6 +2879,226 @@ function toolPdf2Office(id) {
       else await showResult(v, [{ name: name + '.pptx', data: await pdfToPptx(js), type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' }]);
     }));
   });
+  return v;
+}
+
+/* ---------------- Compare two PDFs ---------------- */
+/** Words of a document with where they sit on the page (fractions, top-left origin). */
+async function pdfWords(js) {
+  const words = [];
+  for (let n = 1; n <= js.numPages; n++) {
+    await progress(t('renderingPage', { n, total: js.numPages }));
+    const page = await js.getPage(n);
+    const vp = page.getViewport({ scale: 1 });
+    const tc = await page.getTextContent();
+    for (const item of tc.items) {
+      if (!item.str || !item.str.trim()) continue;
+      const tx = pdfjsLib.Util.transform(vp.transform, item.transform);
+      const size = Math.hypot(tx[2], tx[3]);
+      const flat = tx[0] > 0 && Math.abs(tx[1]) < 0.05 * tx[0];
+      const cw = item.width * vp.scale / Math.max(1, item.str.length);
+      const re = /\S+/g; let m;
+      while ((m = re.exec(item.str))) {
+        const w = { text: m[0].normalize('NFKC'), page: n };
+        if (flat) { w.box = { x: (tx[4] + m.index * cw) / vp.width, y: (tx[5] - size) / vp.height, w: m[0].length * cw / vp.width, h: size * 1.25 / vp.height }; if (hasArabic(m[0])) { w.box.x = (tx[4] + item.width * vp.scale - (m.index + m[0].length) * cw) / vp.width; } }
+        words.push(w);
+      }
+    }
+    page.cleanup();
+  }
+  return words;
+}
+/** Myers diff on two arrays of strings. Returns [{t:'='|'-'|'+', i, j}] or null when the documents are too different. */
+function diffWords(a, b, maxD = 4000) {
+  let s = 0; while (s < a.length && s < b.length && a[s] === b[s]) s++;
+  let ea = a.length, eb = b.length; while (ea > s && eb > s && a[ea - 1] === b[eb - 1]) { ea--; eb--; }
+  const A = a.slice(s, ea), B = b.slice(s, eb), N = A.length, M = B.length;
+  const out = []; for (let i = 0; i < s; i++) out.push({ t: '=', i, j: i });
+  const mid = [];
+  if (N || M) {
+    const off = N + M + 1; const v = new Int32Array(2 * off + 1); const trace = [];
+    let found = -1;
+    for (let d = 0; d <= N + M; d++) {
+      if (d > maxD) return null;
+      trace.push(v.slice(off - d, off + d + 1));
+      for (let k = -d; k <= d; k += 2) {
+        let x = (k === -d || (k !== d && v[off + k - 1] < v[off + k + 1])) ? v[off + k + 1] : v[off + k - 1] + 1;
+        let y = x - k;
+        while (x < N && y < M && A[x] === B[y]) { x++; y++; }
+        v[off + k] = x;
+        if (x >= N && y >= M) { found = d; break; }
+      }
+      if (found >= 0) break;
+    }
+    // walk back
+    let x = N, y = M;
+    for (let d = found; d > 0; d--) {
+      const vv = trace[d], at = k => vv[k + d];
+      const k = x - y;
+      const prevK = (k === -d || (k !== d && at(k - 1) < at(k + 1))) ? k + 1 : k - 1;
+      const px = at(prevK), py = px - prevK;
+      while (x > px && y > py) { mid.push({ t: '=', i: s + x - 1, j: s + y - 1 }); x--; y--; }
+      if (x === px) mid.push({ t: '+', j: s + y - 1 }); else mid.push({ t: '-', i: s + x - 1 });
+      x = px; y = py;
+    }
+    while (x > 0 && y > 0) { mid.push({ t: '=', i: s + x - 1, j: s + y - 1 }); x--; y--; }
+  }
+  out.push(...mid.reverse());
+  for (let i = ea, j = eb; i < a.length; i++, j++) out.push({ t: '=', i, j });
+  return out;
+}
+/** Join neighbouring changed words on the same line into one box. */
+function mergeBoxes(words) {
+  const boxes = [];
+  for (const w of words) {
+    if (!w.box) continue;
+    const last = boxes[boxes.length - 1];
+    if (last && last.page === w.page && Math.abs(last.y - w.box.y) < w.box.h * 0.3 && w.box.x - (last.x + last.w) < 0.03 && w.box.x >= last.x - 0.01) { last.w = Math.max(last.w, w.box.x + w.box.w - last.x); }
+    else boxes.push({ page: w.page, ...w.box });
+  }
+  return boxes;
+}
+
+function toolCompare() {
+  const v = toolShell('compare'); v.zipName = 'compare.zip';
+  const body = v.querySelector('.body');
+  const picked = { a: null, b: null };
+  const pick = (k, f) => { picked[k] = f; draw(); };
+  const draw = () => {
+    body.innerHTML = '';
+    const grid = h('<div class="cmp-pick"></div>');
+    for (const k of ['a', 'b']) {
+      const col = h(`<div><div class="cmp-label">${esc(t(k === 'a' ? 'cmpOld' : 'cmpNew'))}</div></div>`);
+      if (picked[k]) {
+        const row = h(`<div class="file-list" style="margin:0"><li style="list-style:none"><span class="name">${esc(picked[k].name)}</span><span class="meta">${fmtSize(picked[k].size)}</span><button class="btn small">${esc(t('change'))}</button></li></div>`);
+        row.querySelector('button').addEventListener('click', () => pick(k, null));
+        col.appendChild(row);
+      } else col.appendChild(dropZone({ accept: 'application/pdf,.pdf', multiple: k === 'a', label: t('chooseFile'), onFiles: fs => { if (fs.length > 1) { picked.a = fs[0]; picked.b = fs[1]; draw(); } else pick(k, fs[0]); } }));
+      grid.appendChild(col);
+    }
+    body.appendChild(grid);
+    if (picked.a && picked.b) {
+      const go = h(`<div class="btn-row"><button class="btn primary">${esc(t('cmpBtn'))}</button></div>`);
+      go.querySelector('button').addEventListener('click', () => run(v, () => compare(picked.a, picked.b)));
+      body.appendChild(go);
+    }
+  };
+  async function compare(fa, fb) {
+    const [ba, bb] = [await readBytes(fa), await readBytes(fb)];
+    const [ja, jb] = [await loadJs(ba), await loadJs(bb)];
+    const wa = await pdfWords(ja), wb = await pdfWords(jb);
+    await progress(t('cmpWorking'));
+    let ops = null, note = '';
+    if (!wa.length || !wb.length) note = t('cmpNoText');
+    else { ops = diffWords(wa.map(w => w.text), wb.map(w => w.text)); if (!ops) note = t('cmpTooDifferent'); }
+    const del = [], add = [], changes = [];
+    if (ops) {
+      let cur = null;
+      for (const o of ops) {
+        if (o.t === '=') { cur = null; continue; }
+        if (!cur) { cur = { del: [], add: [] }; changes.push(cur); }
+        if (o.t === '-') { del.push(wa[o.i]); cur.del.push(wa[o.i]); } else { add.push(wb[o.j]); cur.add.push(wb[o.j]); }
+      }
+    }
+    const boxesA = mergeBoxes(del), boxesB = mergeBoxes(add);
+    // ---- the comparison view ----
+    body.innerHTML = '';
+    const total = Math.max(ja.numPages, jb.numPages);
+    const ui = h(`<div>
+        <p class="cmp-sum">${esc(ops ? (changes.length ? t('cmpSummary', { n: changes.length, add: add.length, del: del.length }) : t('cmpSame')) : note)}</p>
+        <div class="field"><span>${esc(t('cmpMode'))}</span>${seg('cmode', [['text', t('cmpText')], ['pix', t('cmpPixels')]], ops ? 'text' : 'pix')}</div>
+        <p class="hint">${esc(t('cmpLegend'))}</p>
+        <div class="pager"><button class="btn small" data-prev>${esc(t('prev'))}</button><span data-pn></span><button class="btn small" data-next>${esc(t('next'))}</button></div>
+        <div class="cmp-panes">
+          <div><div class="cmp-label">${esc(t('cmpOld'))}</div><div class="stage cmp-stage" data-s="a"><img alt=""><canvas class="cmp-pix"></canvas></div></div>
+          <div><div class="cmp-label">${esc(t('cmpNew'))}</div><div class="stage cmp-stage" data-s="b"><img alt=""><canvas class="cmp-pix"></canvas></div></div>
+        </div>
+        <div class="btn-row" style="justify-content:center"><button class="btn primary" data-report>${esc(t('cmpReport'))}</button><button class="btn" data-again>${esc(t('startOver'))}</button></div>
+        <div class="cmp-list"></div>
+      </div>`);
+    body.appendChild(ui);
+    ui.querySelector('[data-again]').addEventListener('click', () => route(true));
+    let cur = 1;
+    const cache = new Map();
+    const pageImg = async (js, n, key) => {
+      if (n > js.numPages) return null;
+      if (!cache.has(key + n)) { const r = await renderPage(js, n, { width: 1000 }); cache.set(key + n, { canvas: r.canvas, url: r.canvas.toDataURL('image/jpeg', 0.85) }); }
+      return cache.get(key + n);
+    };
+    async function show(n) {
+      cur = Math.min(total, Math.max(1, n));
+      ui.querySelector('[data-pn]').textContent = `${cur} / ${total}`;
+      ui.querySelector('[data-prev]').disabled = cur <= 1; ui.querySelector('[data-next]').disabled = cur >= total;
+      busy(true);
+      try {
+        const [pa, pb] = [await pageImg(ja, cur, 'a'), await pageImg(jb, cur, 'b')];
+        const mode = val(ui, 'cmode');
+        for (const [k, p, boxes, cls] of [['a', pa, boxesA, 'del'], ['b', pb, boxesB, 'add']]) {
+          const st = ui.querySelector(`[data-s=${k}]`); const img = st.querySelector('img'); const cv = st.querySelector('canvas');
+          st.querySelectorAll('.cmp-mark').forEach(x => x.remove());
+          st.classList.toggle('empty', !p);
+          img.src = p ? p.url : 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
+          cv.style.display = 'none';
+          if (!p) continue;
+          if (mode === 'text') for (const b of boxes.filter(x => x.page === cur)) { const m = h(`<div class="cmp-mark ${cls}"></div>`); placeRect(m, { x: b.x - 0.002, y: b.y, w: b.w + 0.004, h: b.h }); st.appendChild(m); }
+        }
+        if (mode === 'pix' && pa && pb) {
+          // mark pixels that differ (pages are drawn at the same width)
+          const A = pa.canvas, B = pb.canvas, W = Math.min(A.width, B.width), H = Math.min(A.height, B.height);
+          const da = A.getContext('2d').getImageData(0, 0, W, H).data, db = B.getContext('2d').getImageData(0, 0, W, H).data;
+          for (const [k, src] of [['a', A], ['b', B]]) {
+            const cv = ui.querySelector(`[data-s=${k}] canvas`); cv.width = src.width; cv.height = src.height; cv.style.display = 'block';
+            const ctx = cv.getContext('2d'); const out = ctx.createImageData(src.width, src.height);
+            for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+              const i = (y * W + x) * 4, o = (y * src.width + x) * 4;
+              if (Math.abs(da[i] - db[i]) + Math.abs(da[i + 1] - db[i + 1]) + Math.abs(da[i + 2] - db[i + 2]) > 90) { out.data[o] = k === 'a' ? 230 : 20; out.data[o + 1] = k === 'a' ? 30 : 170; out.data[o + 2] = k === 'a' ? 30 : 60; out.data[o + 3] = 150; }
+            }
+            ctx.putImageData(out, 0, 0);
+          }
+        }
+      } finally { busy(false); }
+    }
+    ui.querySelector('[data-prev]').addEventListener('click', () => show(cur - 1));
+    ui.querySelector('[data-next]').addEventListener('click', () => show(cur + 1));
+    ui.querySelectorAll('[name=cmode]').forEach(r => r.addEventListener('change', () => show(cur)));
+    // list of changes
+    const list = ui.querySelector('.cmp-list');
+    const snippet = ws => esc(ws.map(w => w.text).join(' ').slice(0, 160));
+    changes.slice(0, 300).forEach((c, i) => {
+      const pg = (c.add[0] || c.del[0]).page;
+      const item = h(`<button class="cmp-item" type="button"><span class="cmp-n">${i + 1}</span><span>${c.del.length ? `<del>${snippet(c.del)}</del> ` : ''}${c.add.length ? `<ins>${snippet(c.add)}</ins>` : ''}</span><span class="meta">${esc(t('page', { n: pg }))}</span></button>`);
+      item.addEventListener('click', () => { show(pg); ui.querySelector('.cmp-panes').scrollIntoView({ behavior: 'smooth', block: 'start' }); });
+      list.appendChild(item);
+    });
+    // downloadable report: both versions side by side with the changes marked
+    ui.querySelector('[data-report]').addEventListener('click', () => run(v, async () => {
+      const out = await PDFDocument.create();
+      const [la, lb] = [await loadLib(ba), await loadLib(bb)];
+      const pa = la.getPages(), pb = lb.getPages();
+      const red = rgb(0.9, 0.15, 0.15), green = rgb(0.1, 0.65, 0.25);
+      const font = await out.embedFont(StandardFonts.Helvetica);
+      for (let i = 0; i < total; i++) {
+        await progress(t('processingPage', { n: i + 1, total }));
+        const ea = pa[i] ? await out.embedPage(pa[i]) : null, eb = pb[i] ? await out.embedPage(pb[i]) : null;
+        const wA = ea ? ea.width : (eb.width), hA = ea ? ea.height : eb.height, wB = eb ? eb.width : wA, hB = eb ? eb.height : hA;
+        const gap = 24, top = 26, W = wA + wB + gap * 3, H = Math.max(hA, hB) + top + gap;
+        const page = out.addPage([W, H]);
+        page.drawText(`${fa.name.replace(/[^\x20-\x7E]/g, '?')}  |  ${i + 1}`, { x: gap, y: H - 18, size: 9, font, color: red });
+        page.drawText(`${fb.name.replace(/[^\x20-\x7E]/g, '?')}  |  ${i + 1}`, { x: gap * 2 + wA, y: H - 18, size: 9, font, color: green });
+        const place = [[ea, gap, wA, hA, boxesA, red], [eb, gap * 2 + wA, wB, hB, boxesB, green]];
+        for (const [e, x0, w, hh, boxes, col] of place) {
+          if (!e) continue;
+          const y0 = H - top - hh;
+          page.drawPage(e, { x: x0, y: y0 });
+          page.drawRectangle({ x: x0, y: y0, width: w, height: hh, borderColor: rgb(0.7, 0.7, 0.7), borderWidth: 0.5 });
+          for (const b of boxes.filter(x => x.page === i + 1)) page.drawRectangle({ x: x0 + b.x * w, y: y0 + hh - (b.y + b.h) * hh, width: b.w * w, height: b.h * hh, color: col, opacity: 0.3 });
+        }
+      }
+      await showResult(v, [{ name: `compare-${baseName(fa.name)}-${baseName(fb.name)}.pdf`, data: await out.save() }]);
+    }));
+    await show(changes.length ? (changes[0].add[0] || changes[0].del[0]).page : 1);
+  }
+  draw();
   return v;
 }
 
