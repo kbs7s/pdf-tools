@@ -1157,48 +1157,238 @@ function toolOcr() {
 }
 
 /* Edit: add text and white-out boxes */
+/* Edit PDF: a full editor. Add or change text, draw, highlight, shapes, comments, images,
+   and pick up existing text and pictures to change, move or delete them.
+   Every item lives in "visual page" fractions (top-left origin, as the page is shown). */
+const edIc = p => `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${p}</svg>`;
+const ED_TOOLS = {
+  select: edIc('<path d="m5 3 6 17 2.2-7.2L20 11z"/>'),
+  retext: edIc('<path d="M4 7V4h12v3M10 4v13M8 17h4"/><path d="m15 20 5-5 2 2-5 5h-2z"/>'),
+  text: edIc('<path d="M4 7V4h16v3M12 4v16M9 20h6"/>'),
+  pen: edIc('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>'),
+  marker: edIc('<path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/>'),
+  hilite: edIc('<rect x="3" y="8" width="18" height="8" rx="1" fill="currentColor" opacity=".3"/><path d="M7 12h10M3 20h18"/>'),
+  rect: edIc('<rect x="4" y="5" width="16" height="14" rx="1"/>'),
+  ellipse: edIc('<ellipse cx="12" cy="12" rx="9" ry="7"/>'),
+  arrow: edIc('<path d="M5 19 19 5"/><path d="M10 5h9v9"/>'),
+  note: edIc('<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 8h8M8 12h5"/>'),
+  image: edIc('<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/>'),
+  imgsel: edIc('<rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="3 3"/><path d="M12 8v8M8 12h8"/>'),
+  cover: edIc('<rect x="3" y="6" width="18" height="12" rx="1" fill="currentColor" opacity=".3"/><rect x="3" y="6" width="18" height="12" rx="1"/>'),
+};
+const ED_UNDO = edIc('<path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>');
+const ED_FONTS = {
+  sans: ['Helvetica, Arial, sans-serif', 'Helvetica', 'HelveticaBold'],
+  serif: ["'Times New Roman', Times, serif", 'TimesRoman', 'TimesRomanBold'],
+  mono: ["'Courier New', Courier, monospace", 'Courier', 'CourierBold'],
+};
+const ED_DRAG = ['pen', 'marker', 'hilite', 'rect', 'ellipse', 'arrow', 'cover'];
+/** Which settings each kind of item has. */
+const ED_FIELDS = { text: ['text', 'color', 'size', 'font', 'bold'], note: ['text'], pen: ['color', 'width'], marker: ['color', 'width'], rect: ['color', 'width'], ellipse: ['color', 'width'], arrow: ['color', 'width'], hilite: ['color'], cover: ['color'], image: [] };
+
+/** Text layout in points (shared by the preview and the saved file). */
+function edLayout(it) {
+  const c = edLayout.ctx || (edLayout.ctx = document.createElement('canvas').getContext('2d'));
+  c.font = `${it.bold ? '700' : '400'} ${it.size}px ${ED_FONTS[it.font || 'sans'][0]}`;
+  const lines = String(it.text || ' ').split(/\r?\n/);
+  const pad = it.size * 0.1, lh = it.size * 1.25;
+  const widths = lines.map(l => c.measureText(l).width);
+  const firstStrong = String(it.text).match(/[A-Za-zÀ-ɏ֐-ࣿיִ-﻿]/);
+  return { lines, widths, pad, lh, w: Math.max(it.size * 0.6, Math.max(...widths) + pad * 2), h: (lines.length - 1) * lh + it.size * 1.2, rtl: !!(firstStrong && hasArabic(firstStrong[0])) };
+}
+function edTextCanvas(it, scale) {
+  const L = edLayout(it);
+  const c = document.createElement('canvas');
+  c.width = Math.max(2, Math.ceil(L.w * scale)); c.height = Math.max(2, Math.ceil(L.h * scale));
+  const ctx = c.getContext('2d');
+  ctx.font = `${it.bold ? '700' : '400'} ${it.size * scale}px ${ED_FONTS[it.font || 'sans'][0]}`;
+  ctx.fillStyle = it.color; ctx.textBaseline = 'alphabetic';
+  ctx.direction = L.rtl ? 'rtl' : 'ltr'; ctx.textAlign = L.rtl ? 'right' : 'left';
+  L.lines.forEach((l, i) => ctx.fillText(l, (L.rtl ? L.w - L.pad : L.pad) * scale, (it.size * 0.92 + i * L.lh) * scale));
+  return c;
+}
+/** Arrow head triangle for a line from S to E (any point space). */
+function edArrowHead(S, E, lw) {
+  const dx = E[0] - S[0], dy = E[1] - S[1], len = Math.hypot(dx, dy) || 1, ux = dx / len, uy = dy / len;
+  const hl = Math.max(8, lw * 4), hw = hl * 0.55;
+  const B = [E[0] - ux * hl, E[1] - uy * hl];
+  return { tip: E, a: [B[0] - uy * hw, B[1] + ux * hw], b: [B[0] + uy * hw, B[1] - ux * hw], base: B };
+}
+/** Background colour around a rectangle and the strongest ink colour inside it, from a rendered page. */
+function edSample(canvas, vw, r) {
+  const s = canvas.width / vw, ctx = canvas.getContext('2d');
+  const x0 = Math.max(0, Math.floor(r.x * s) - 2), y0 = Math.max(0, Math.floor(r.y * s) - 2);
+  const x1 = Math.min(canvas.width, Math.ceil((r.x + r.w) * s) + 2), y1 = Math.min(canvas.height, Math.ceil((r.y + r.h) * s) + 2);
+  const W = x1 - x0, H = y1 - y0;
+  if (W < 1 || H < 1) return { bg: '#ffffff', fg: '#000000' };
+  const d = ctx.getImageData(x0, y0, W, H).data;
+  const counts = new Map(); let best = null, bestN = 0;
+  const px = (x, y) => { const i = (y * W + x) * 4; return [d[i], d[i + 1], d[i + 2]]; };
+  for (let x = 0; x < W; x++) for (const y of [0, H - 1]) { const p = px(x, y), k = p.map(v => v >> 4).join(); const n = (counts.get(k) || 0) + 1; counts.set(k, n); if (n > bestN) { bestN = n; best = p; } }
+  for (let y = 0; y < H; y++) for (const x of [0, W - 1]) { const p = px(x, y), k = p.map(v => v >> 4).join(); const n = (counts.get(k) || 0) + 1; counts.set(k, n); if (n > bestN) { bestN = n; best = p; } }
+  let fg = [0, 0, 0], far = -1;
+  for (let i = 0; i < d.length; i += 4) { const dist = Math.abs(d[i] - best[0]) + Math.abs(d[i + 1] - best[1]) + Math.abs(d[i + 2] - best[2]); if (dist > far) { far = dist; fg = [d[i], d[i + 1], d[i + 2]]; } }
+  const hex = p => '#' + p.map(v => v.toString(16).padStart(2, '0')).join('');
+  return { bg: hex(best), fg: far < 80 ? '#000000' : hex(fg) };
+}
+/** Find lines of text and pictures on a page (in points, top-left origin). */
+async function edAnalyse(js, n) {
+  const page = await js.getPage(n);
+  const vp = page.getViewport({ scale: 1 });
+  const U = pdfjsLib.Util, OPS = pdfjsLib.OPS;
+  const ops = await page.getOperatorList();
+  // pictures: follow the transformation matrix through the drawing commands
+  const imgs = []; let ctm = [1, 0, 0, 1, 0, 0]; const stack = [];
+  const paint = new Set([OPS.paintImageXObject, OPS.paintInlineImageXObject, OPS.paintImageMaskXObject, OPS.paintJpegXObject].filter(x => x !== undefined));
+  for (let i = 0; i < ops.fnArray.length; i++) {
+    const fn = ops.fnArray[i], a = ops.argsArray[i];
+    if (fn === OPS.save) stack.push(ctm);
+    else if (fn === OPS.restore) ctm = stack.pop() || ctm;
+    else if (fn === OPS.transform) ctm = U.transform(ctm, a);
+    else if (fn === OPS.paintFormXObjectBegin) { stack.push(ctm); if (a && a[0]) ctm = U.transform(ctm, a[0]); }
+    else if (fn === OPS.paintFormXObjectEnd) ctm = stack.pop() || ctm;
+    else if (paint.has(fn)) {
+      const m = U.transform(vp.transform, ctm);
+      const pts = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([x, y]) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]);
+      const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+      const r = { x: Math.max(0, Math.min(...xs)), y: Math.max(0, Math.min(...ys)) };
+      r.w = Math.min(vp.width, Math.max(...xs)) - r.x; r.h = Math.min(vp.height, Math.max(...ys)) - r.y;
+      const area = r.w * r.h / (vp.width * vp.height);
+      if (r.w > 6 && r.h > 6 && area < 0.85) imgs.push(r);
+    }
+  }
+  // text: join pieces that sit on the same line next to each other
+  const tc = await page.getTextContent();
+  const runs = [];
+  let cur = null;
+  for (const item of tc.items) {
+    if (typeof item.str !== 'string') continue;
+    const tx = U.transform(vp.transform, item.transform);
+    const size = Math.hypot(tx[2], tx[3]);
+    if (!(tx[0] > 0) || Math.abs(tx[1]) > 0.05 * tx[0] || size < 2) { cur = null; continue; }
+    const left = tx[4], right = left + item.width * vp.scale, base = tx[5];
+    if (!item.str.trim()) { if (cur) cur.text += ' '; continue; }
+    let font = 'sans', bold = false;
+    try { const f = page.commonObjs.get(item.fontName); const nm = String(f.name || ''); bold = !!f.bold || /bold|black|heavy|semibold|demi/i.test(nm); font = /courier|mono/i.test(nm) ? 'mono' : (/times|serif|georgia|garamond|cambria|roman|minion|book/i.test(nm) && !/sans/i.test(nm)) ? 'serif' : 'sans'; } catch {}
+    if (!font || tc.styles[item.fontName]?.fontFamily === 'monospace') font = 'mono';
+    if (cur && Math.abs(cur.base - base) < size * 0.3 && Math.abs(cur.size - size) < size * 0.35 && left - cur.right < size * 1.2 && left - cur.right > -size * 0.6) {
+      if (left - cur.right > size * 0.15 && !cur.text.endsWith(' ')) cur.text += ' ';
+      cur.text += item.str; cur.right = Math.max(cur.right, right);
+    } else if (cur && Math.abs(cur.base - base) < size * 0.3 && cur.left - right < size * 1.2 && cur.left - right > -size * 0.6) {
+      cur.text = item.str + (cur.left - right > size * 0.15 ? ' ' : '') + cur.text; cur.left = Math.min(cur.left, left); // right-to-left text
+    } else {
+      cur = { text: item.str, left, right, base, size, font, bold };
+      runs.push(cur);
+    }
+  }
+  runs.forEach(r => { r.text = r.text.replace(/\s+/g, ' ').trim(); });
+  page.cleanup();
+  return { runs: runs.filter(r => r.text && r.right > r.left), imgs, vw: vp.width, vh: vp.height };
+}
+
 function toolEdit() {
   const v = toolShell('edit');
   const body = v.querySelector('.body');
   singlePdf(body, async (file, bytes) => {
     const js = await loadJs(bytes);
     const total = js.numPages;
-    const items = []; // {page, kind:'text'|'box', x, y (top-left, fraction), w, h (fraction, box only), text, size, color}
-    let current = 1, selected = null, vw = 1, vh = 1;
-    const ui = h(`<div style="margin-top:14px">
-        <div class="field"><span>${esc(t('editMode'))}</span>${seg('mode', [['text', t('modeText')], ['box', t('modeBox')]], 'text')}</div>
-        <div class="opts" data-p="text">
-          <label class="field" style="grid-column:1/-1"><span>${esc(t('yourText'))}</span><textarea name="text" rows="2" dir="auto"></textarea></label>
-          <label class="field"><span>${esc(t('fontSize'))}</span><input type="number" name="size" value="14" min="4" max="200"></label>
-          <label class="field"><span>${esc(t('color'))}</span><input type="color" name="tcolor" value="#000000"></label>
+    let items = [], selected = null, tool = 'text', current = 1, vw = 1, vh = 1;
+    const undo = [];
+    const cfg = {
+      text: { color: '#000000', size: 14, font: 'sans', bold: false }, note: {},
+      pen: { color: '#1d4ed8', lw: 2 }, marker: { color: '#ffd400', lw: 14 }, hilite: { color: '#ffd400' },
+      rect: { color: '#e11d48', lw: 2 }, ellipse: { color: '#e11d48', lw: 2 }, arrow: { color: '#e11d48', lw: 2 }, cover: { color: '#ffffff' }, image: {},
+    };
+    const ui = h(`<div class="editor" style="margin-top:14px">
+        <div class="ed-bar" role="toolbar">
+          ${Object.keys(ED_TOOLS).map(k => `<button type="button" class="ed-tool" data-tool="${k}" title="${esc(t('ed_' + k))}">${ED_TOOLS[k]}<span>${esc(t('ed_' + k))}</span></button>`).join('')}
+          <button type="button" class="ed-tool" data-undo title="${esc(t('edUndo'))}" disabled>${ED_UNDO}<span>${esc(t('edUndo'))}</span></button>
         </div>
-        <div class="opts hidden" data-p="box">
-          <label class="field"><span>${esc(t('boxColor'))}</span><input type="color" name="bcolor" value="#ffffff"></label>
+        <p class="hint" data-hint style="margin:10px 0 0"></p>
+        <div class="ed-props">
+          <label class="field" data-f="text" style="grid-column:1/-1"><span>${esc(t('yourText'))}</span><textarea name="etext" rows="2" dir="auto"></textarea></label>
+          <label class="field" data-f="color"><span>${esc(t('color'))}</span><input type="color" name="ecolor"></label>
+          <label class="field" data-f="size"><span>${esc(t('fontSize'))}</span><input type="number" name="esize" min="4" max="200"></label>
+          <label class="field" data-f="width"><span>${esc(t('edWidth'))}</span><input type="range" name="ewidth" min="1" max="30"></label>
+          <div class="field" data-f="font"><span>${esc(t('edFont'))}</span>${seg('efont', [['sans', t('edSans')], ['serif', t('edSerif')], ['mono', t('edMono')]], 'sans')}</div>
+          <label class="check" data-f="bold"><input type="checkbox" name="ebold"> ${esc(t('edBold'))}</label>
+          <div data-f="del"><button type="button" class="btn small" data-del>${esc(t('edDelete'))}</button></div>
         </div>
-        <p class="hint" data-hint></p>
-        <div class="pager"><button class="btn small" data-prev>${esc(t('prev'))}</button><span data-pn></span><button class="btn small" data-next>${esc(t('next'))}</button></div>
-        <div class="stage-wrap"><div class="stage"><img alt=""></div></div>
+        ${pagerHtml()}
+        <input type="file" accept="image/*" hidden data-imgpick>
         <div class="btn-row" style="justify-content:center"><button class="btn primary" data-save>${esc(t('save'))}</button></div>
       </div>`);
     body.appendChild(ui);
     const stage = ui.querySelector('.stage'), stageImg = stage.querySelector('img');
-    const mode = () => val(ui, 'mode');
-    const syncMode = () => {
-      ui.querySelectorAll('[data-p]').forEach(n => n.classList.toggle('hidden', n.dataset.p !== mode()));
-      ui.querySelector('[data-hint]').textContent = t(mode() === 'text' ? 'editHintText' : 'editHintBox');
+    const F = n => ui.querySelector(`[name=${n}]`);
+    const hint = ui.querySelector('[data-hint]');
+
+    /* ---- undo ---- */
+    const clone = list => list.map(i => ({ ...i, pts: i.pts && i.pts.map(p => p.slice()) }));
+    const key = list => JSON.stringify(list, (k, x) => (k === 'src' || k === 'bytes' ? undefined : x));
+    function snap() {
+      const k = key(items);
+      if (undo.length && undo[undo.length - 1].k === k) return;
+      undo.push({ k, items: clone(items) }); if (undo.length > 60) undo.shift();
+      ui.querySelector('[data-undo]').disabled = false;
+    }
+    function doUndo() {
+      const now = key(items);
+      while (undo.length && undo[undo.length - 1].k === now) undo.pop();
+      const s = undo.pop(); if (!s) return;
+      items = clone(s.items); selected = null; ui.querySelector('[data-undo]').disabled = !undo.length;
+      drawAll(); syncProps();
+    }
+
+    /* ---- settings panel ---- */
+    const kindOf = it => it.tool;
+    function syncProps() {
+      const k = selected ? kindOf(selected) : tool;
+      const fields = ED_FIELDS[k] || [];
+      const c = selected || cfg[k] || {};
+      ui.querySelectorAll('.ed-props [data-f]').forEach(n => n.classList.toggle('hidden', n.dataset.f === 'del' ? !selected : !fields.includes(n.dataset.f)));
+      if (c.color) F('ecolor').value = c.color;
+      if (c.size) F('esize').value = Math.round(c.size);
+      if (c.lw) F('ewidth').value = c.lw;
+      if (c.font) ui.querySelector(`[name=efont][value=${c.font}]`).checked = true;
+      F('ebold').checked = !!c.bold;
+      F('etext').value = selected && (k === 'text' || k === 'note') ? selected.text : '';
+      F('etext').placeholder = k === 'note' ? t('edNoteHolder') : t('sampleText');
+      ui.querySelectorAll('[data-tool]').forEach(b => b.classList.toggle('on', b.dataset.tool === tool));
+      hint.textContent = t('edHint_' + tool);
+      stage.classList.toggle('drawing', ED_DRAG.includes(tool));
+      stage.style.touchAction = ED_DRAG.includes(tool) ? 'none' : '';
+    }
+    const setProp = (p, value) => {
+      const k = selected ? kindOf(selected) : tool;
+      if (cfg[k]) cfg[k][p] = value;
+      if (selected) { selected[p] = value; drawAll(); }
     };
-    ui.addEventListener('change', e => { if (e.target.name === 'mode') { selected = null; syncMode(); drawItems(); } });
-    syncMode();
+    ui.querySelector('.ed-props').addEventListener('focusin', () => { if (selected) snap(); });
+    ui.querySelector('.ed-props').addEventListener('pointerdown', () => { if (selected) snap(); });
+    F('ecolor').addEventListener('input', () => setProp('color', F('ecolor').value));
+    F('esize').addEventListener('input', () => setProp('size', Math.min(200, Math.max(4, +F('esize').value || 14))));
+    F('ewidth').addEventListener('input', () => setProp('lw', +F('ewidth').value));
+    ui.querySelectorAll('[name=efont]').forEach(r => r.addEventListener('change', () => setProp('font', r.value)));
+    F('ebold').addEventListener('change', () => setProp('bold', F('ebold').checked));
+    F('etext').addEventListener('input', () => { if (selected && (selected.tool === 'text' || selected.tool === 'note')) { selected.text = F('etext').value; drawAll(); } });
+    ui.querySelector('[data-del]').addEventListener('click', () => removeItem(selected));
+    function removeItem(it) {
+      if (!it) return; snap();
+      items.splice(items.indexOf(it), 1); if (selected === it) selected = null;
+      drawAll(); syncProps();
+    }
 
-    const textImg = it => textCanvas(it.text || ' ', { px: it.size, color: it.color, weight: '400', scale: 2 });
-    // live-edit the selected item
-    const field = n => ui.querySelector(`[name=${n}]`);
-    field('text').addEventListener('input', () => { if (selected?.kind === 'text') { selected.text = field('text').value; drawItems(); } });
-    field('size').addEventListener('input', () => { if (selected?.kind === 'text') { selected.size = Math.max(4, +field('size').value || 14); drawItems(); } });
-    field('tcolor').addEventListener('input', () => { if (selected?.kind === 'text') { selected.color = field('tcolor').value; drawItems(); } });
-    field('bcolor').addEventListener('input', () => { if (selected?.kind === 'box') { selected.color = field('bcolor').value; drawItems(); } });
+    ui.querySelector('.ed-bar').addEventListener('click', e => {
+      const b = e.target.closest('button'); if (!b) return;
+      if (b.hasAttribute('data-undo')) { doUndo(); return; }
+      tool = b.dataset.tool; selected = null;
+      syncProps(); drawAll();
+      if (tool === 'image') { pickAt = null; imgPick.click(); }
+    });
 
-    const cache = new Map();
+    /* ---- pages ---- */
+    const cache = new Map(), found = new Map();
     async function showPage(n) {
       current = n; selected = null;
       ui.querySelector('[data-pn]').textContent = `${n} / ${total}`;
@@ -1207,99 +1397,336 @@ function toolEdit() {
       if (!cache.has(n)) {
         busy(true);
         try {
-          const r = await renderPage(js, n, { width: Math.min(1400, Math.max(600, stage.parentElement.clientWidth * (window.devicePixelRatio || 1))) });
-          cache.set(n, { url: r.canvas.toDataURL('image/jpeg', 0.85), w: r.width, h: r.height });
+          const r = await renderPage(js, n, { width: Math.min(1600, Math.max(700, stage.parentElement.clientWidth * (window.devicePixelRatio || 1))) });
+          cache.set(n, { canvas: r.canvas, url: r.canvas.toDataURL('image/jpeg', 0.85), w: r.width, h: r.height });
         } finally { busy(false); }
       }
       const c = cache.get(n); vw = c.w; vh = c.h; stageImg.src = c.url;
-      drawItems();
+      await new Promise(r => { if (stageImg.complete) r(); else stageImg.onload = r; });
+      drawAll(); syncProps();
     }
-    function select(it) {
-      selected = it;
-      if (it) {
-        const m = ui.querySelector(`[name=mode][value=${it.kind}]`); if (!m.checked) { m.checked = true; syncMode(); }
-        if (it.kind === 'text') { field('text').value = it.text; field('size').value = it.size; field('tcolor').value = it.color; }
-        else field('bcolor').value = it.color;
+    async function analysis(n) {
+      if (!found.has(n)) { busy(true, t('edFinding')); try { found.set(n, await edAnalyse(js, n)); } finally { busy(false); } }
+      return found.get(n);
+    }
+
+    /* ---- drawing items on screen ---- */
+    const ptPx = () => stage.getBoundingClientRect().width / vw; // screen pixels per point
+    function svgFor(it) {
+      const W = it.w * vw, H = it.h * vh, lw = it.lw || 2;
+      const P = ([u, v]) => [u * W, v * H];
+      let inner = '';
+      if (it.tool === 'pen' || it.tool === 'marker') inner = `<polyline points="${it.pts.map(p => P(p).join(',')).join(' ')}" fill="none" stroke="${it.color}" stroke-width="${lw}" stroke-linecap="round" stroke-linejoin="round"/>`;
+      else if (it.tool === 'arrow') {
+        const S = P(it.pts[0]), E = P(it.pts[1]), a = edArrowHead(S, E, lw);
+        inner = `<line x1="${S[0]}" y1="${S[1]}" x2="${a.base[0]}" y2="${a.base[1]}" stroke="${it.color}" stroke-width="${lw}" stroke-linecap="round"/><polygon points="${[a.tip, a.a, a.b].map(p => p.join(',')).join(' ')}" fill="${it.color}"/>`;
       }
-      stage.querySelectorAll('.placed').forEach(n => n.classList.toggle('sel', n._it === it));
+      else if (it.tool === 'rect') inner = `<rect x="${lw / 2}" y="${lw / 2}" width="${Math.max(0, W - lw)}" height="${Math.max(0, H - lw)}" fill="none" stroke="${it.color}" stroke-width="${lw}"/>`;
+      else if (it.tool === 'ellipse') inner = `<ellipse cx="${W / 2}" cy="${H / 2}" rx="${Math.max(0, W / 2 - lw / 2)}" ry="${Math.max(0, H / 2 - lw / 2)}" fill="none" stroke="${it.color}" stroke-width="${lw}"/>`;
+      return `<svg class="ed-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${inner}</svg>`;
     }
-    function drawItems() {
-      stage.querySelectorAll('.placed').forEach(n => n.remove());
+    function layout(el, it) {
+      if (it.tool === 'text') { const L = edLayout(it); it.w = L.w / vw; it.h = L.h / vh; }
+      if (it.tool === 'note') { it.w = 22 / vw; it.h = 22 / vh; }
+      el.style.left = it.x * 100 + '%'; el.style.top = it.y * 100 + '%';
+      el.style.width = it.w * 100 + '%'; el.style.height = it.h * 100 + '%';
+      const sig = JSON.stringify([it.text, it.size, it.color, it.font, it.bold, it.lw, it.w, it.h, it.pts]);
+      if (el._sig === sig) return; el._sig = sig;
+      if (it.tool === 'text') { el.querySelector('.ed-c').innerHTML = ''; const c = edTextCanvas(it, Math.max(2, ptPx() * (window.devicePixelRatio || 1))); c.style.cssText = 'width:100%;height:100%;display:block'; el.querySelector('.ed-c').appendChild(c); }
+      else if (it.tool === 'hilite' || it.tool === 'cover') el.querySelector('.ed-c').style.background = it.color;
+      else if (it.tool === 'image') { if (!el.querySelector('img')) el.querySelector('.ed-c').innerHTML = `<img alt="" src="${it.src}">`; }
+      else if (it.tool === 'note') { el.title = it.text || ''; }
+      else el.querySelector('.ed-c').innerHTML = svgFor(it);
+    }
+    function drawAll() {
+      stage.querySelectorAll('.placed, .ed-hot').forEach(n => n.remove());
       for (const it of items.filter(i => i.page === current)) {
-        const el = h(`<div class="placed${it === selected ? ' sel' : ''}"><button class="x" type="button">×</button><span class="rs"></span></div>`);
-        el._it = it;
-        const layout = () => {
-          let w = it.w, hh = it.h;
-          if (it.kind === 'text') { const tc = textImg(it); w = tc.width / vw; hh = tc.height / vh; if (!el._img || el._txt !== it.text + it.size + it.color) { el._txt = it.text + it.size + it.color; el.querySelector('img')?.remove(); const im = document.createElement('img'); im.src = tc.canvas.toDataURL(); el.prepend(im); el._img = im; } }
-          else el.style.background = it.color;
-          el.style.left = it.x * 100 + '%'; el.style.top = it.y * 100 + '%';
-          el.style.width = w * 100 + '%'; el.style.height = hh * 100 + '%';
-        };
-        layout();
+        const el = h(`<div class="placed ed-${it.tool}${it === selected ? ' sel' : ''}"><div class="ed-c"></div>${it.tool === 'note' ? edIc('<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>') : ''}<button class="x" type="button" aria-label="${esc(t('edDelete'))}">×</button>${it.tool === 'note' ? '' : '<span class="rs"></span>'}</div>`);
+        el._it = it; layout(el, it);
         const x = el.querySelector('.x');
         x.addEventListener('pointerdown', e => e.stopPropagation());
-        x.addEventListener('click', e => { e.stopPropagation(); items.splice(items.indexOf(it), 1); if (selected === it) selected = null; drawItems(); });
+        x.addEventListener('click', e => { e.stopPropagation(); removeItem(it); });
         el.addEventListener('pointerdown', e => {
           if (e.target.classList.contains('rs') || e.target.classList.contains('x')) return;
           e.preventDefault(); e.stopPropagation(); el.setPointerCapture(e.pointerId); select(it);
-          const r = stage.getBoundingClientRect(); const sx = e.clientX, sy = e.clientY, ox = it.x, oy = it.y;
-          const mv = ev => { it.x = Math.min(0.98, Math.max(0, ox + (ev.clientX - sx) / r.width)); it.y = Math.min(0.98, Math.max(0, oy + (ev.clientY - sy) / r.height)); layout(); };
+          const r = stage.getBoundingClientRect(); const sx = e.clientX, sy = e.clientY, ox = it.x, oy = it.y; let moved = false;
+          const mv = ev => {
+            if (!moved) { if (Math.hypot(ev.clientX - sx, ev.clientY - sy) < 3) return; snap(); moved = true; }
+            it.x = Math.min(1 - Math.min(it.w, 0.02), Math.max(-it.w + 0.02, ox + (ev.clientX - sx) / r.width));
+            it.y = Math.min(1 - Math.min(it.h, 0.02), Math.max(-it.h + 0.02, oy + (ev.clientY - sy) / r.height)); layout(el, it);
+          };
           const up = () => { el.removeEventListener('pointermove', mv); el.removeEventListener('pointerup', up); el.removeEventListener('pointercancel', up); };
           el.addEventListener('pointermove', mv); el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up);
         });
         const rs = el.querySelector('.rs');
-        rs.addEventListener('pointerdown', e => {
-          e.preventDefault(); e.stopPropagation(); rs.setPointerCapture(e.pointerId); select(it);
+        rs?.addEventListener('pointerdown', e => {
+          e.preventDefault(); e.stopPropagation(); rs.setPointerCapture(e.pointerId); select(it); snap();
           const r = stage.getBoundingClientRect(); const sx = e.clientX, sy = e.clientY, ow = it.w, oh = it.h, os = it.size;
           const mv = ev => {
             const dx = (ev.clientX - sx) / r.width, dy = (ev.clientY - sy) / r.height;
-            if (it.kind === 'box') { it.w = Math.max(0.01, ow + dx); it.h = Math.max(0.005, oh + dy); }
-            else { it.size = Math.max(4, Math.round(os * (1 + dx * r.width / Math.max(40, el.offsetWidth)))); field('size').value = it.size; }
-            layout();
+            if (it.tool === 'text') { it.size = Math.min(200, Math.max(4, os * (ow + dx) / ow)); F('esize').value = Math.round(it.size); }
+            else if (it.tool === 'image') { it.w = Math.max(0.02, ow + dx); it.h = it.w * oh / ow; }
+            else { it.w = Math.max(0.005, ow + dx); it.h = Math.max(0.005, oh + dy); }
+            layout(el, it);
           };
           const up = () => { rs.removeEventListener('pointermove', mv); rs.removeEventListener('pointerup', up); rs.removeEventListener('pointercancel', up); };
           rs.addEventListener('pointermove', mv); rs.addEventListener('pointerup', up); rs.addEventListener('pointercancel', up);
         });
         stage.appendChild(el);
       }
+      if (tool === 'retext' || tool === 'imgsel') drawHot();
+    }
+    async function drawHot() {
+      const n = current, a = await analysis(n);
+      if (n !== current || (tool !== 'retext' && tool !== 'imgsel')) return;
+      stage.querySelectorAll('.ed-hot').forEach(x => x.remove());
+      const used = new Set(items.filter(i => i.page === n && i.from).map(i => i.from));
+      const list = tool === 'retext' ? a.runs.map((r, i) => ({ i, r: { x: r.left, y: r.base - r.size * 0.95, w: r.right - r.left, h: r.size * 1.2 }, run: r })) : a.imgs.map((r, i) => ({ i, r }));
+      const pre = tool === 'retext' ? 't' : 'i';
+      if (!list.length) hint.textContent = t(tool === 'retext' ? 'edNoText' : 'edNoImages');
+      for (const o of list) {
+        if (used.has(`${pre}${n}:${o.i}`)) continue;
+        const el = h(`<div class="ed-hot ${pre === 't' ? 'txt' : 'pic'}"></div>`);
+        placeRect(el, { x: o.r.x / a.vw, y: o.r.y / a.vh, w: o.r.w / a.vw, h: o.r.h / a.vh });
+        el.addEventListener('click', e => { e.stopPropagation(); pre === 't' ? pickText(o, a) : pickImage(o, a); });
+        stage.insertBefore(el, stage.querySelector('.placed'));
+      }
+    }
+    function select(it) {
+      selected = it;
+      stage.querySelectorAll('.placed').forEach(n => n.classList.toggle('sel', n._it === it));
+      syncProps();
+    }
+
+    /* ---- picking up existing text and pictures ---- */
+    function pickText(o, a) {
+      snap();
+      const run = o.run, c = cache.get(current);
+      const pad = 1.5;
+      const coverR = { x: run.left - pad, y: run.base - run.size * 0.95 - pad, w: run.right - run.left + pad * 2, h: run.size * 1.25 + pad * 2 };
+      const col = edSample(c.canvas, vw, { x: run.left, y: run.base - run.size * 0.8, w: run.right - run.left, h: run.size });
+      const from = `t${current}:${o.i}`;
+      items.push({ page: current, tool: 'cover', from, color: col.bg, x: coverR.x / vw, y: coverR.y / vh, w: coverR.w / vw, h: coverR.h / vh });
+      const it = { page: current, tool: 'text', from, text: run.text, size: Math.round(run.size * 10) / 10, color: col.fg, font: run.font, bold: run.bold };
+      const L = edLayout(it);
+      it.x = (L.rtl ? run.right + L.pad - L.w : run.left - L.pad) / vw; it.y = (run.base - it.size * 0.92) / vh;
+      items.push(it); selected = it; drawAll(); syncProps();
+      F('etext').focus({ preventScroll: true }); F('etext').select();
+    }
+    async function pickImage(o) {
+      snap();
+      busy(true);
+      try {
+        const n = current, r = o.r, c = cache.get(n);
+        const big = await renderPage(js, n, { scale: Math.min(4, 1600 / Math.max(r.w, r.h, 1)), maxSide: 5000 });
+        const s = big.canvas.width / vw;
+        const cut = document.createElement('canvas'); cut.width = Math.max(1, Math.round(r.w * s)); cut.height = Math.max(1, Math.round(r.h * s));
+        cut.getContext('2d').drawImage(big.canvas, Math.round(r.x * s), Math.round(r.y * s), cut.width, cut.height, 0, 0, cut.width, cut.height);
+        const blob = await canvasBlob(cut, 'image/jpeg', 0.92);
+        const from = `i${n}:${o.i}`;
+        const col = edSample(c.canvas, vw, { x: r.x - 3, y: r.y - 3, w: r.w + 6, h: r.h + 6 });
+        items.push({ page: n, tool: 'cover', from, color: col.bg, x: (r.x - 1.5) / vw, y: (r.y - 1.5) / vh, w: (r.w + 3) / vw, h: (r.h + 3) / vh });
+        const it = { page: n, tool: 'image', from, src: URL.createObjectURL(blob), bytes: new Uint8Array(await blob.arrayBuffer()), kind: 'jpg', x: r.x / vw, y: r.y / vh, w: r.w / vw, h: r.h / vh };
+        items.push(it); tool = 'select'; selected = it; drawAll(); syncProps();
+      } finally { busy(false); }
+    }
+
+    /* ---- adding images ---- */
+    const imgPick = ui.querySelector('[data-imgpick]'); let pickAt = null;
+    imgPick.addEventListener('change', async () => {
+      const f = imgPick.files[0]; imgPick.value = ''; if (!f) return;
+      await run(v, async () => {
+        const c = await imageToCanvas(f, 2000);
+        const png = /png|gif|webp|svg/.test(f.type);
+        const blob = await canvasBlob(c, png ? 'image/png' : 'image/jpeg', 0.9);
+        snap();
+        const w = Math.min(0.5, 0.5 * (c.width / c.height) * (vh / vw) * 0.8 + 0.1), hh = w * vw / vh * c.height / c.width;
+        const at = pickAt || { x: 0.5, y: 0.4 };
+        const it = { page: current, tool: 'image', src: URL.createObjectURL(blob), bytes: new Uint8Array(await blob.arrayBuffer()), kind: png ? 'png' : 'jpg', w, h: hh, x: Math.max(0, Math.min(1 - w, at.x - w / 2)), y: Math.max(0, Math.min(1 - hh, at.y - hh / 2)) };
+        items.push(it); tool = 'select'; selected = it; drawAll(); syncProps();
+      });
+    });
+
+    /* ---- creating items with the pointer ---- */
+    let temp = null;
+    stage.addEventListener('pointerdown', e => {
+      if (e.target !== stageImg && e.target !== stage) return;
+      const r = stage.getBoundingClientRect();
+      const fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
+      if (!ED_DRAG.includes(tool)) return; // taps are handled on click
+      e.preventDefault(); stage.setPointerCapture(e.pointerId);
+      if (selected) select(null);
+      const c = cfg[tool]; const pts = [[fx, fy]];
+      temp = h(`<svg class="ed-temp" viewBox="0 0 ${vw} ${vh}" preserveAspectRatio="none"></svg>`); stage.appendChild(temp);
+      const P = p => [p[0] * vw, p[1] * vh];
+      const paintTemp = () => {
+        const A = P(pts[0]), B = P(pts[pts.length - 1]);
+        const x = Math.min(A[0], B[0]), y = Math.min(A[1], B[1]), w = Math.abs(A[0] - B[0]), hh = Math.abs(A[1] - B[1]);
+        let s = '';
+        if (tool === 'pen' || tool === 'marker') s = `<polyline points="${pts.map(p => P(p).join(',')).join(' ')}" fill="none" stroke="${c.color}" stroke-width="${c.lw}" stroke-linecap="round" stroke-linejoin="round" ${tool === 'marker' ? 'opacity=".45"' : ''}/>`;
+        else if (tool === 'arrow') { const a = edArrowHead(A, B, c.lw); s = `<line x1="${A[0]}" y1="${A[1]}" x2="${a.base[0]}" y2="${a.base[1]}" stroke="${c.color}" stroke-width="${c.lw}" stroke-linecap="round"/><polygon points="${[a.tip, a.a, a.b].map(p => p.join(',')).join(' ')}" fill="${c.color}"/>`; }
+        else if (tool === 'ellipse') s = `<ellipse cx="${x + w / 2}" cy="${y + hh / 2}" rx="${w / 2}" ry="${hh / 2}" fill="none" stroke="${c.color}" stroke-width="${c.lw}"/>`;
+        else if (tool === 'rect') s = `<rect x="${x}" y="${y}" width="${w}" height="${hh}" fill="none" stroke="${c.color}" stroke-width="${c.lw}"/>`;
+        else s = `<rect x="${x}" y="${y}" width="${w}" height="${hh}" fill="${c.color}" ${tool === 'hilite' ? 'opacity=".45"' : 'stroke="#999" stroke-width="0.5"'}/>`;
+        temp.innerHTML = s;
+      };
+      const mv = ev => {
+        const p = [Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width)), Math.min(1, Math.max(0, (ev.clientY - r.top) / r.height))];
+        if (tool === 'pen' || tool === 'marker') { const last = pts[pts.length - 1]; if (Math.hypot((p[0] - last[0]) * r.width, (p[1] - last[1]) * r.height) < 2) return; pts.push(p); }
+        else pts[1] = p;
+        paintTemp();
+      };
+      const up = () => {
+        stage.removeEventListener('pointermove', mv); stage.removeEventListener('pointerup', up); stage.removeEventListener('pointercancel', up);
+        temp.remove(); temp = null;
+        finishDrag(pts, fx, fy);
+      };
+      stage.addEventListener('pointermove', mv); stage.addEventListener('pointerup', up); stage.addEventListener('pointercancel', up);
+    });
+    function finishDrag(pts, fx, fy) {
+      const c = cfg[tool];
+      const tap = pts.length < 2 || Math.hypot((pts[pts.length - 1][0] - pts[0][0]) * vw, (pts[pts.length - 1][1] - pts[0][1]) * vh) < 4;
+      let it;
+      if (tool === 'pen' || tool === 'marker') {
+        if (pts.length < 2) pts.push([pts[0][0] + 0.5 / vw, pts[0][1] + 0.5 / vh]);
+        const padX = (c.lw / 2 + 1) / vw, padY = (c.lw / 2 + 1) / vh;
+        const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+        const x = Math.min(...xs) - padX, y = Math.min(...ys) - padY, w = Math.max(...xs) - Math.min(...xs) + padX * 2, hh = Math.max(...ys) - Math.min(...ys) + padY * 2;
+        it = { tool, color: c.color, lw: c.lw, x, y, w, h: hh, pts: pts.map(p => [(p[0] - x) / w, (p[1] - y) / hh]) };
+      } else if (tool === 'arrow') {
+        let [A, B] = [pts[0], pts[pts.length - 1]];
+        if (tap) { A = [fx - 0.1, fy + 0.05]; B = [fx, fy]; }
+        const padX = (c.lw * 3 + 2) / vw, padY = (c.lw * 3 + 2) / vh;
+        const x = Math.min(A[0], B[0]) - padX, y = Math.min(A[1], B[1]) - padY, w = Math.abs(A[0] - B[0]) + padX * 2, hh = Math.abs(A[1] - B[1]) + padY * 2;
+        it = { tool, color: c.color, lw: c.lw, x, y, w, h: hh, pts: [[(A[0] - x) / w, (A[1] - y) / hh], [(B[0] - x) / w, (B[1] - y) / hh]] };
+      } else {
+        let [A, B] = [pts[0], pts[pts.length - 1]];
+        if (tap) { const dw = { hilite: 0.3, cover: 0.25 }[tool] || 0.2, dh = { hilite: 0.022, cover: 0.03 }[tool] || 0.1; A = [fx - dw / 2, fy - dh / 2]; B = [fx + dw / 2, fy + dh / 2]; }
+        it = { tool, color: c.color, lw: c.lw, x: Math.min(A[0], B[0]), y: Math.min(A[1], B[1]), w: Math.max(0.005, Math.abs(A[0] - B[0])), h: Math.max(0.005, Math.abs(A[1] - B[1])) };
+      }
+      snap();
+      it.page = current; items.push(it);
+      selected = (tool === 'pen' || tool === 'marker') ? null : it;
+      drawAll(); syncProps();
     }
     stage.addEventListener('click', e => {
       if (e.target !== stageImg) return;
       const r = stage.getBoundingClientRect();
       const fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
+      if (ED_DRAG.includes(tool)) return;
       if (selected) { select(null); return; }
-      let it;
-      if (mode() === 'text') {
-        const text = field('text').value.trim() ? field('text').value : t('sampleText');
-        it = { page: current, kind: 'text', text, size: Math.max(4, +field('size').value || 14), color: field('tcolor').value, x: fx, y: Math.max(0, fy - 0.01) };
-      } else {
-        it = { page: current, kind: 'box', color: field('bcolor').value, w: 0.25, h: 0.03, x: Math.max(0, fx - 0.125), y: Math.max(0, fy - 0.015) };
-      }
-      items.push(it); selected = it; drawItems(); select(it);
-      if (it.kind === 'text' && it.text === t('sampleText')) { field('text').value = ''; field('text').placeholder = t('sampleText'); field('text').focus({ preventScroll: true }); }
+      if (tool === 'text') {
+        snap();
+        const c = cfg.text;
+        const it = { page: current, tool: 'text', text: F('etext').value.trim() ? F('etext').value : t('sampleText'), size: c.size, color: c.color, font: c.font, bold: c.bold };
+        it.x = fx; it.y = Math.max(0, fy - it.size * 0.6 / vh);
+        items.push(it); selected = it; drawAll(); syncProps();
+        F('etext').focus({ preventScroll: true }); F('etext').select();
+      } else if (tool === 'note') {
+        snap();
+        const it = { page: current, tool: 'note', text: '', x: Math.min(fx, 1 - 22 / vw), y: Math.min(fy, 1 - 22 / vh) };
+        items.push(it); selected = it; drawAll(); syncProps();
+        F('etext').focus({ preventScroll: true });
+      } else if (tool === 'image') { pickAt = { x: fx, y: fy }; imgPick.click(); }
     });
+    const onKey = e => {
+      if (!ui.isConnected) { document.removeEventListener('keydown', onKey); return; }
+      const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName);
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !typing) { e.preventDefault(); doUndo(); }
+      else if ((e.key === 'Delete' || e.key === 'Backspace') && selected && !typing) { e.preventDefault(); removeItem(selected); }
+      else if (e.key === 'Escape' && selected) select(null);
+    };
+    document.addEventListener('keydown', onKey);
     ui.querySelector('[data-prev]').addEventListener('click', () => showPage(current - 1));
     ui.querySelector('[data-next]').addEventListener('click', () => showPage(current + 1));
+
+    /* ---- saving ---- */
     ui.querySelector('[data-save]').addEventListener('click', () => run(v, async () => {
-      if (!items.length) throw new Error(t('editNothing'));
+      const list = items.filter(it => !(it.tool === 'text' && !String(it.text).trim()));
+      if (!list.length) throw new Error(t('editNothing'));
+      const L = window.PDFLib;
       const doc = await loadLib(bytes);
       const pages = doc.getPages();
-      // boxes first so text can sit on top of them
-      for (const it of [...items].sort((a, b) => (a.kind === 'box' ? 0 : 1) - (b.kind === 'box' ? 0 : 1))) {
-        const page = pages[it.page - 1]; const box = visualBox(page);
-        if (it.kind === 'box') {
-          const w = it.w * box.vw, hh = it.h * box.vh;
-          const p = toUser(box, it.x * box.vw, box.vh - it.y * box.vh - hh);
-          page.drawRectangle({ x: p.x, y: p.y, width: w, height: hh, color: hexToRgb(it.color), rotate: degrees(box.rot) });
-        } else {
-          if (!it.text.trim()) continue;
-          const tc = textCanvas(it.text, { px: it.size, color: it.color, weight: '400', scale: 4 });
-          const img = await embedCanvasPng(doc, tc.canvas);
-          drawImageVisual(page, box, img, it.x * box.vw + tc.width / 2, box.vh - it.y * box.vh - tc.height / 2, tc.width, tc.height);
+      const fonts = {}, gs = {};
+      const font = async name => fonts[name] || (fonts[name] = await doc.embedFont(StandardFonts[name]));
+      const gsName = (pi, op, bm) => {
+        const k = `${pi}|${op}|${bm}`;
+        if (!gs[k]) gs[k] = pages[pi].node.newExtGState('GS', doc.context.register(doc.context.obj({ Type: 'ExtGState', CA: op, ca: op, ...(bm ? { BM: bm } : {}) })));
+        return gs[k];
+      };
+      for (const it of list) {
+        const pi = it.page - 1, page = pages[pi], box = visualBox(page);
+        // a point given in fractions of the item's box -> PDF user space
+        const V = (u, w) => { const p = toUser(box, (it.x + u * it.w) * box.vw, box.vh - (it.y + w * it.h) * box.vh); return [p.x, p.y]; };
+        const Vpt = ([X, Y]) => { const p = toUser(box, X, box.vh - Y); return [p.x, p.y]; }; // visual points (top-left origin)
+        const col = hexToRgb(it.color || '#000000');
+        const ops = [L.pushGraphicsState()];
+        const rgbOps = () => [L.setStrokingRgbColor(col.red, col.green, col.blue), L.setFillingRgbColor(col.red, col.green, col.blue)];
+        const poly = ptsUser => [L.moveTo(...ptsUser[0]), ...ptsUser.slice(1).map(p => L.lineTo(...p))];
+        if (it.tool === 'pen' || it.tool === 'marker') {
+          if (it.tool === 'marker') ops.push(L.setGraphicsState(gsName(pi, 0.45, 'Multiply')));
+          ops.push(...rgbOps(), L.setLineWidth(it.lw), L.setLineCap(L.LineCapStyle.Round), L.setLineJoin(L.LineJoinStyle.Round), ...poly(it.pts.map(p => V(p[0], p[1]))), L.stroke());
+        } else if (it.tool === 'arrow') {
+          const S = [(it.x + it.pts[0][0] * it.w) * box.vw, (it.y + it.pts[0][1] * it.h) * box.vh], E = [(it.x + it.pts[1][0] * it.w) * box.vw, (it.y + it.pts[1][1] * it.h) * box.vh];
+          const a = edArrowHead(S, E, it.lw);
+          ops.push(...rgbOps(), L.setLineWidth(it.lw), L.setLineCap(L.LineCapStyle.Round), ...poly([Vpt(S), Vpt(a.base)]), L.stroke(), ...poly([Vpt(a.tip), Vpt(a.a), Vpt(a.b)]), L.closePath(), L.fill());
+        } else if (it.tool === 'rect') {
+          const i = it.lw / 2, iu = i / (it.w * box.vw), iv = i / (it.h * box.vh);
+          ops.push(...rgbOps(), L.setLineWidth(it.lw), L.setLineJoin(L.LineJoinStyle.Miter), ...poly([V(iu, iv), V(1 - iu, iv), V(1 - iu, 1 - iv), V(iu, 1 - iv)]), L.closePath(), L.stroke());
+        } else if (it.tool === 'ellipse') {
+          const k = 0.5523 / 2, i = it.lw / 2, iu = i / (it.w * box.vw), iv = i / (it.h * box.vh);
+          const rx = 0.5 - iu, ry = 0.5 - iv, E = (u, w) => V(0.5 + u * rx * 2, 0.5 + w * ry * 2); // u, w in -0.5..0.5
+          ops.push(...rgbOps(), L.setLineWidth(it.lw), L.moveTo(...E(0.5, 0)),
+            L.appendBezierCurve(...E(0.5, k), ...E(k, 0.5), ...E(0, 0.5)), L.appendBezierCurve(...E(-k, 0.5), ...E(-0.5, k), ...E(-0.5, 0)),
+            L.appendBezierCurve(...E(-0.5, -k), ...E(-k, -0.5), ...E(0, -0.5)), L.appendBezierCurve(...E(k, -0.5), ...E(0.5, -k), ...E(0.5, 0)), L.closePath(), L.stroke());
+        } else if (it.tool === 'hilite' || it.tool === 'cover') {
+          if (it.tool === 'hilite') ops.push(L.setGraphicsState(gsName(pi, 0.45, 'Multiply')));
+          ops.push(...rgbOps(), ...poly([V(0, 0), V(1, 0), V(1, 1), V(0, 1)]), L.closePath(), L.fill());
         }
+        if (ops.length > 1) { ops.push(L.popGraphicsState()); page.pushOperators(...ops); continue; }
+        if (it.tool === 'image') {
+          const img = it.kind === 'png' ? await doc.embedPng(it.bytes) : await doc.embedJpg(it.bytes);
+          const w = it.w * box.vw, hh = it.h * box.vh;
+          drawImageVisual(page, box, img, it.x * box.vw + w / 2, box.vh - it.y * box.vh - hh / 2, w, hh);
+        } else if (it.tool === 'text') {
+          const lay = edLayout(it);
+          const fname = ED_FONTS[it.font || 'sans'][it.bold ? 2 : 1];
+          let f = null;
+          if (!lay.rtl && !hasArabic(it.text)) { try { f = await font(fname); f.encodeText(it.text.replace(/\r?\n/g, '')); } catch { f = null; } }
+          if (f) {
+            // real, selectable text
+            lay.lines.forEach((line, i) => {
+              if (!line) return;
+              const p = toUser(box, it.x * box.vw + lay.pad, box.vh - (it.y * box.vh + it.size * 0.92 + i * lay.lh));
+              page.drawText(line, { x: p.x, y: p.y, size: it.size, font: f, color: col, rotate: degrees(box.rot) });
+            });
+          } else {
+            // other languages (Arabic etc.) are drawn as a sharp picture of the text
+            const c = edTextCanvas(it, 4);
+            const img = await embedCanvasPng(doc, c);
+            drawImageVisual(page, box, img, it.x * box.vw + lay.w / 2, box.vh - it.y * box.vh - lay.h / 2, lay.w, lay.h);
+          }
+        }
+      }
+      // comments become real PDF comments that other apps can open
+      for (const it of list.filter(i => i.tool === 'note')) {
+        const page = pages[it.page - 1];
+        const r = rectToUser(page, { x: it.x, y: it.y, w: it.w, h: it.h });
+        const W = r.width, H = r.height;
+        const ap = doc.context.formXObject([
+          L.setFillingRgbColor(1, 0.82, 0.2), L.setStrokingRgbColor(0.55, 0.4, 0), L.setLineWidth(1),
+          L.moveTo(0.5, 0.5), L.lineTo(W - 0.5, 0.5), L.lineTo(W - 0.5, H - 0.5), L.lineTo(0.5, H - 0.5), L.closePath(), L.fillAndStroke(),
+          L.moveTo(W * 0.2, H * 0.7), L.lineTo(W * 0.8, H * 0.7), L.moveTo(W * 0.2, H * 0.5), L.lineTo(W * 0.8, H * 0.5), L.moveTo(W * 0.2, H * 0.3), L.lineTo(W * 0.6, H * 0.3), L.stroke(),
+        ], { BBox: [0, 0, W, H] });
+        const annot = doc.context.obj({
+          Type: 'Annot', Subtype: 'Text', Rect: [r.x, r.y, r.x + W, r.y + H], Contents: L.PDFHexString.fromText(it.text || ''),
+          Name: 'Comment', C: [1, 0.82, 0.2], F: 4, Open: false, M: L.PDFString.fromDate(new Date()), AP: { N: doc.context.register(ap) },
+        });
+        page.node.addAnnot(doc.context.register(annot));
       }
       await showResult(v, [{ name: baseName(file.name) + '-edited.pdf', data: await doc.save() }]);
     }));
+    syncProps();
     showPage(1);
   });
   return v;

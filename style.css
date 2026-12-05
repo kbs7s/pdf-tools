@@ -226,3 +226,43 @@ footer { text-align: center; color: var(--muted); font-size: 13px; padding: 24px
 .files-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 12px; }
 .files-bar .grow { flex: 1; }
 @media (max-width: 420px) { .hdr-files, .lang-btn { padding: 4px 10px; } header.top .brand { font-size: 16px; } }
+
+/* Edit PDF */
+.ed-bar { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; scrollbar-width: thin; }
+.ed-tool { flex: none; display: flex; flex-direction: column; align-items: center; gap: 3px; min-width: 62px; padding: 7px 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--text); cursor: pointer; font-size: 11.5px; line-height: 1.15; }
+.ed-tool span { max-width: 74px; text-align: center; }
+.ed-tool.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.ed-tool:disabled { opacity: .4; cursor: default; }
+.ed-props { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px 12px; align-items: end; margin-top: 10px; }
+.ed-props:not(:has(> :not(.hidden))) { display: none; }
+.stage .placed.ed-pen, .stage .placed.ed-marker, .stage .placed.ed-arrow, .stage .placed.ed-rect, .stage .placed.ed-ellipse, .stage .placed.ed-hilite { border-color: transparent; }
+.stage .placed.sel { border-color: var(--accent); }
+.stage .placed.ed-text:not(.sel) { border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.stage.drawing .placed:not(.sel) { pointer-events: none; }
+.placed .x, .placed .rs { display: none; }
+.placed.sel .x, .placed.sel .rs { display: block; }
+.ed-c { width: 100%; height: 100%; }
+.ed-c img { width: 100%; height: 100%; display: block; pointer-events: none; }
+.ed-svg { width: 100%; height: 100%; display: block; overflow: visible; pointer-events: none; }
+.ed-marker .ed-svg, .ed-hilite .ed-c { opacity: .45; mix-blend-mode: multiply; }
+.placed.ed-note { border: 0; color: #8a6400; }
+.placed.ed-note .ed-c { position: absolute; inset: 0; background: #ffd133; border-radius: 3px; box-shadow: 0 1px 3px rgba(0,0,0,.35); }
+.placed.ed-note svg { position: absolute; inset: 12%; width: 76%; height: 76%; pointer-events: none; }
+.placed.ed-note.sel .ed-c { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ed-temp { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.ed-hot { position: absolute; cursor: pointer; border-radius: 2px; }
+.ed-hot.txt { outline: 1.5px dashed #2563eb; background: rgba(37, 99, 235, .08); }
+.ed-hot.pic { outline: 2px dashed #16a34a; background: rgba(22, 163, 74, .1); }
+.ed-hot:hover { background: rgba(37, 99, 235, .2); }
+.stage .placed.ed-cover:not(.sel) { border: 1px dotted rgba(120, 120, 120, .6); }
+.stage .placed.ed-image:not(.sel) { border-color: transparent; }
+.ed-bar { position: sticky; top: 50px; z-index: 6; background: var(--card); padding-top: 4px; }
+.ed-props .field > span { font-size: 12px; }
+.ed-props .field input, .ed-props .field textarea { min-height: 36px; padding: 6px 9px; }
+.ed-props .field input[type=color] { height: 36px; }
+.ed-props .seg label { padding: 4px 10px; font-size: 13px; }
+@media (max-width: 560px) {
+  .ed-props { grid-template-columns: 1fr 1fr; gap: 8px; }
+  .ed-props [data-f=font] { grid-column: 1 / -1; }
+  .ed-tool { min-width: 56px; font-size: 11px; padding: 6px 4px; }
+}
