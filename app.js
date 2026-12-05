@@ -207,6 +207,10 @@ const ICONS = {
   nup: ic('<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M12 5v14"/>'),
   gray: ic('<circle cx="12" cy="12" r="9"/><path d="M12 3v18" /><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/>'),
   repair: ic('<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4z"/>'),
+  office2pdf: ic('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/><path d="M8 13h8M8 17h5"/>'),
+  pdf2word: ic('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/><path d="m7.5 12 1.5 6 2-4 2 4 1.5-6"/>'),
+  pdf2excel: ic('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/><path d="M8 12h8v6H8zM12 12v6M8 15h8"/>'),
+  pdf2ppt: ic('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/><rect x="7.5" y="12" width="9" height="6" rx="1"/>'),
   upload: ic('<path d="M12 16V4"/><path d="m6 10 6-6 6 6"/><path d="M4 20h16"/>'),
 };
 
@@ -359,6 +363,10 @@ const TOOLS = [
   { id: 'scan', render: toolScan },
   { id: 'img2pdf', render: toolImg2Pdf },
   { id: 'pdf2img', render: toolPdf2Img },
+  { id: 'office2pdf', render: toolOffice2Pdf },
+  { id: 'pdf2word', render: toolPdf2Office },
+  { id: 'pdf2excel', render: toolPdf2Office },
+  { id: 'pdf2ppt', render: toolPdf2Office },
   { id: 'extract', render: toolExtract },
   { id: 'ocr', render: toolOcr },
   { id: 'edit', render: toolEdit },
@@ -1232,7 +1240,7 @@ function edSample(canvas, vw, r) {
   return { bg: hex(best), fg: far < 80 ? '#000000' : hex(fg) };
 }
 /** Find lines of text and pictures on a page (in points, top-left origin). */
-async function edAnalyse(js, n) {
+async function edAnalyse(js, n, gapK = 1.2) {
   const page = await js.getPage(n);
   const vp = page.getViewport({ scale: 1 });
   const U = pdfjsLib.Util, OPS = pdfjsLib.OPS;
@@ -1271,10 +1279,10 @@ async function edAnalyse(js, n) {
     let font = 'sans', bold = false;
     try { const f = page.commonObjs.get(item.fontName); const nm = String(f.name || ''); bold = !!f.bold || /bold|black|heavy|semibold|demi/i.test(nm); font = /courier|mono/i.test(nm) ? 'mono' : (/times|serif|georgia|garamond|cambria|roman|minion|book/i.test(nm) && !/sans/i.test(nm)) ? 'serif' : 'sans'; } catch {}
     if (!font || tc.styles[item.fontName]?.fontFamily === 'monospace') font = 'mono';
-    if (cur && Math.abs(cur.base - base) < size * 0.3 && Math.abs(cur.size - size) < size * 0.35 && left - cur.right < size * 1.2 && left - cur.right > -size * 0.6) {
+    if (cur && Math.abs(cur.base - base) < size * 0.3 && Math.abs(cur.size - size) < size * 0.35 && left - cur.right < size * gapK && left - cur.right > -size * 0.6) {
       if (left - cur.right > size * 0.15 && !cur.text.endsWith(' ')) cur.text += ' ';
       cur.text += item.str; cur.right = Math.max(cur.right, right);
-    } else if (cur && Math.abs(cur.base - base) < size * 0.3 && cur.left - right < size * 1.2 && cur.left - right > -size * 0.6) {
+    } else if (cur && Math.abs(cur.base - base) < size * 0.3 && cur.left - right < size * gapK && cur.left - right > -size * 0.6) {
       cur.text = item.str + (cur.left - right > size * 0.15 ? ' ' : '') + cur.text; cur.left = Math.min(cur.left, left); // right-to-left text
     } else {
       cur = { text: item.str, left, right, base, size, font, bold };
@@ -2319,6 +2327,557 @@ if ('launchQueue' in window) {
     incomingFiles = await Promise.all(params.files.map(fh => fh.getFile()));
     location.hash = 'shared'; route(true);
   });
+}
+
+/* ---------------- Office conversion (all in the browser) ---------------- */
+const officeLoaded = new Set();
+async function needOffice(...names) {
+  for (const n of names) if (!officeLoaded.has(n)) { await loadScript(libUrl('office/' + n)); officeLoaded.add(n); }
+}
+/** An off-screen box to lay out documents in before taking a picture of them. */
+function officeHost(width) {
+  const wrap = h('<div style="position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;pointer-events:none" aria-hidden="true"><div class="office-host"></div></div>');
+  document.body.appendChild(wrap);
+  const host = wrap.firstChild; if (width) host.style.width = width + 'px';
+  return { host, done: () => wrap.remove() };
+}
+const snapEl = (el, scale, w, hh) => window.html2canvas(el, { scale, backgroundColor: '#ffffff', logging: false, useCORS: true, width: w, height: hh, windowWidth: Math.max(1200, w || 0) });
+/** Cut a tall canvas into page-height pieces, preferring blank rows so lines of text are not cut in half. */
+function cutCanvas(canvas, pieceH) {
+  const out = []; const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  let y = 0;
+  while (y < canvas.height - 2) {
+    let end = Math.min(canvas.height, y + pieceH);
+    if (end < canvas.height) {
+      const look = Math.floor(pieceH * 0.2);
+      const band = ctx.getImageData(0, end - look, canvas.width, look).data;
+      for (let r = look - 1; r >= 0; r--) {
+        let blank = true;
+        for (let x = 0; x < canvas.width; x += 3) { const i = (r * canvas.width + x) * 4; if (band[i] < 235 || band[i + 1] < 235 || band[i + 2] < 235) { blank = false; break; } }
+        if (blank) { end = end - look + r + 1; break; }
+      }
+    }
+    out.push({ y, h: end - y }); y = end;
+  }
+  return out;
+}
+/** Add a picture (canvas, or part of one) to the PDF as a page. */
+async function addCanvasPage(doc, canvas, pageW, pageH, place) {
+  const blob = await canvasBlob(canvas, 'image/jpeg', 0.9);
+  const img = await doc.embedJpg(new Uint8Array(await blob.arrayBuffer()));
+  const page = doc.addPage([pageW, pageH]);
+  const p = place || { x: 0, y: 0, w: pageW, h: pageH };
+  page.drawImage(img, { x: p.x, y: pageH - p.y - p.h, width: p.w, height: p.h });
+  return page;
+}
+const PX2PT = 0.75;
+function pieceCanvas(src, y, hh) {
+  const c = document.createElement('canvas'); c.width = src.width; c.height = Math.max(1, hh);
+  const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(src, 0, y, src.width, hh, 0, 0, src.width, hh);
+  return c;
+}
+
+/* Word -> PDF */
+async function docxToPdf(buf, doc) {
+  await needOffice('docx-preview.min.js', 'html2canvas-pro.min.js');
+  const { host, done } = officeHost();
+  try {
+    await window.docx.renderAsync(buf, host, host, { inWrapper: false, breakPages: true, ignoreLastRenderedPageBreak: false, experimental: true, renderHeaders: true, renderFooters: true, renderFootnotes: true, renderEndnotes: true, useBase64URL: true });
+    await document.fonts?.ready;
+    const secs = [...host.querySelectorAll('section.docx')];
+    if (!secs.length) throw new Error(t('officeEmpty'));
+    let n = 0;
+    for (const s of secs) {
+      await progress(t('officePage', { n: ++n }));
+      const cs = getComputedStyle(s);
+      const W = s.offsetWidth, pageH = parseFloat(cs.minHeight) || W * 1.414;
+      const padT = parseFloat(cs.paddingTop) || 0, padB = parseFloat(cs.paddingBottom) || 0;
+      s.style.minHeight = '0';
+      const scale = 2, H = s.offsetHeight;
+      const canvas = await snapEl(s, scale, W, H);
+      if (H <= pageH * 1.01) { const c = pieceCanvas(canvas, 0, Math.min(canvas.height, Math.round(pageH * scale))); const full = document.createElement('canvas'); full.width = c.width; full.height = Math.round(pageH * scale); const fx = full.getContext('2d'); fx.fillStyle = '#fff'; fx.fillRect(0, 0, full.width, full.height); fx.drawImage(c, 0, 0); await addCanvasPage(doc, full, W * PX2PT, pageH * PX2PT); continue; }
+      // longer than one page: cut the body into pages and keep the margins on every page
+      const body = pieceCanvas(canvas, Math.round(padT * scale), canvas.height - Math.round((padT + padB) * scale));
+      for (const part of cutCanvas(body, Math.round((pageH - padT - padB) * scale))) {
+        await addCanvasPage(doc, pieceCanvas(body, part.y, part.h), W * PX2PT, pageH * PX2PT, { x: 0, y: padT * PX2PT, w: W * PX2PT, h: part.h / scale * PX2PT });
+      }
+    }
+  } finally { done(); }
+}
+
+/* Excel -> PDF */
+async function xlsxToPdf(buf, doc) {
+  await needOffice('xlsx.full.min.js', 'html2canvas-pro.min.js');
+  const XLSX = window.XLSX;
+  const wb = XLSX.read(buf, { type: 'array', cellDates: true, cellStyles: true });
+  const rtl = !!wb.Workbook?.Views?.[0]?.RTL;
+  let pages = 0;
+  for (const [i, name] of wb.SheetNames.entries()) {
+    if (wb.Workbook?.Sheets?.[i]?.Hidden) continue;
+    const ws = wb.Sheets[name];
+    if (!ws || !ws['!ref']) continue;
+    await progress(t('officeSheet', { name }));
+    const { host, done } = officeHost();
+    try {
+      host.innerHTML = `<div class="xl-sheet" dir="${rtl ? 'rtl' : 'auto'}"><div class="xl-name">${esc(name)}</div>${XLSX.utils.sheet_to_html(ws, { header: '', footer: '' })}</div>`;
+      const box = host.firstChild;
+      box.querySelectorAll('td').forEach(td => { if (/^[-+]?[\d.,٠-٩]+%?$/.test(td.textContent.trim())) td.style.textAlign = 'end'; td.dir = 'auto'; });
+      if (!box.querySelector('td')?.textContent && box.textContent.trim() === name) continue;
+      const W = box.scrollWidth, H = box.scrollHeight;
+      const land = W > 760; const pw = land ? 842 : 595, ph = land ? 595 : 842, m = 28;
+      const contentW = (pw - m * 2) / PX2PT; // px available
+      const fit = Math.min(1, contentW / W);
+      const scale = Math.min(2.5, 2 * fit) || 1;
+      const canvas = await snapEl(box, scale, W, H);
+      const pxPerPt = canvas.width / (W * fit * PX2PT); // canvas pixels per PDF point
+      for (const part of cutCanvas(canvas, Math.round((ph - m * 2) * pxPerPt))) {
+        await addCanvasPage(doc, pieceCanvas(canvas, part.y, part.h), pw, ph, { x: rtl ? pw - m - W * fit * PX2PT : m, y: m, w: W * fit * PX2PT, h: part.h / pxPerPt });
+        pages++;
+      }
+    } finally { done(); }
+  }
+  if (!pages) throw new Error(t('officeEmpty'));
+}
+
+/* PowerPoint -> PDF: a small renderer for slides (text, pictures, shapes, tables, backgrounds) */
+const kidsOf = (el, name) => el ? [...el.children].filter(c => c.localName === name) : [];
+const kidOf = (el, name) => kidsOf(el, name)[0] || null;
+const pathOf = (el, ...names) => names.reduce((e, n) => kidOf(e, n), el);
+const rAttr = (el, name) => el ? ([...el.attributes].find(a => a.localName === name && a.prefix === 'r')?.value ?? null) : null;
+const num = (v, d = 0) => (v === null || v === undefined || v === '') ? d : +v;
+function hexMix(hex, fn) { const n = parseInt(hex, 16); return fn([(n >> 16) & 255, (n >> 8) & 255, n & 255]); }
+function applyColorMods(hex, el) {
+  let [r, g, b] = hexMix(hex, x => x); let alpha = 1;
+  const toHsl = () => { const R = r / 255, G = g / 255, B = b / 255, mx = Math.max(R, G, B), mn = Math.min(R, G, B); let hh = 0, s = 0; const l = (mx + mn) / 2; if (mx !== mn) { const d = mx - mn; s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn); hh = mx === R ? (G - B) / d + (G < B ? 6 : 0) : mx === G ? (B - R) / d + 2 : (R - G) / d + 4; hh /= 6; } return [hh, s, l]; };
+  const fromHsl = (hh, s, l) => { const f = (p, q, t2) => { if (t2 < 0) t2 += 1; if (t2 > 1) t2 -= 1; return t2 < 1 / 6 ? p + (q - p) * 6 * t2 : t2 < 1 / 2 ? q : t2 < 2 / 3 ? p + (q - p) * (2 / 3 - t2) * 6 : p; }; if (!s) { r = g = b = Math.round(l * 255); return; } const q = l < 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q; r = Math.round(f(p, q, hh + 1 / 3) * 255); g = Math.round(f(p, q, hh) * 255); b = Math.round(f(p, q, hh - 1 / 3) * 255); };
+  for (const m of el ? [...el.children] : []) {
+    const v = num(m.getAttribute('val')) / 100000;
+    if (m.localName === 'lumMod' || m.localName === 'lumOff') { const [hh, s, l] = toHsl(); fromHsl(hh, s, Math.min(1, Math.max(0, m.localName === 'lumMod' ? l * v : l + v))); }
+    else if (m.localName === 'tint') { r = Math.round(r + (255 - r) * (1 - v)); g = Math.round(g + (255 - g) * (1 - v)); b = Math.round(b + (255 - b) * (1 - v)); }
+    else if (m.localName === 'shade') { r = Math.round(r * v); g = Math.round(g * v); b = Math.round(b * v); }
+    else if (m.localName === 'alpha') alpha = v;
+  }
+  return alpha < 1 ? `rgba(${r},${g},${b},${alpha.toFixed(2)})` : `rgb(${r},${g},${b})`;
+}
+function pptColor(holder, theme, phClr) {
+  if (!holder) return null;
+  for (const c of holder.children) {
+    if (c.localName === 'srgbClr') return applyColorMods(c.getAttribute('val'), c);
+    if (c.localName === 'sysClr') return applyColorMods(c.getAttribute('lastClr') || '000000', c);
+    if (c.localName === 'schemeClr') { const v = c.getAttribute('val'); const base = v === 'phClr' ? (phClr || '000000') : theme.colors[{ tx1: 'dk1', bg1: 'lt1', tx2: 'dk2', bg2: 'lt2' }[v] || v] || '000000'; return applyColorMods(base, c); }
+    if (c.localName === 'prstClr') { const named = { black: '000000', white: 'FFFFFF', red: 'FF0000', green: '008000', blue: '0000FF', yellow: 'FFFF00', gray: '808080' }; return applyColorMods(named[c.getAttribute('val')] || '000000', c); }
+  }
+  return null;
+}
+function pptFill(spPr, theme, styleEl) {
+  if (spPr) {
+    if (kidOf(spPr, 'noFill')) return 'transparent';
+    const sf = kidOf(spPr, 'solidFill'); if (sf) return pptColor(sf, theme);
+    const gf = kidOf(spPr, 'gradFill'); if (gf) { const stops = kidsOf(pathOf(gf, 'gsLst'), 'gs').map(gs => `${pptColor(gs, theme)} ${num(gs.getAttribute('pos')) / 1000}%`); const ang = num(kidOf(gf, 'lin')?.getAttribute('ang'), 5400000) / 60000; return stops.length ? `linear-gradient(${ang + 90}deg, ${stops.join(',')})` : null; }
+  }
+  const ref = pathOf(styleEl, 'fillRef'); if (ref && num(ref.getAttribute('idx')) > 0) return pptColor(ref, theme);
+  return null;
+}
+
+async function pptxToPdf(buf, doc) {
+  await needOffice('html2canvas-pro.min.js');
+  const zip = await JSZip.loadAsync(buf);
+  const xml = async p => { const f = zip.file(p); return f ? new DOMParser().parseFromString(await f.async('string'), 'application/xml') : null; };
+  const resolve = (dir, target) => { if (target.startsWith('/')) return target.slice(1); const parts = (dir + '/' + target).split('/'); const out = []; for (const s of parts) { if (s === '..') out.pop(); else if (s && s !== '.') out.push(s); } return out.join('/'); };
+  const relsOf = async p => { const dir = p.slice(0, p.lastIndexOf('/')), name = p.slice(p.lastIndexOf('/') + 1); const d = await xml(`${dir}/_rels/${name}.rels`); const m = {}; if (d) for (const r of d.getElementsByTagNameNS('*', 'Relationship')) m[r.getAttribute('Id')] = { target: r.getAttribute('TargetMode') === 'External' ? null : resolve(dir, r.getAttribute('Target')), type: r.getAttribute('Type') }; return m; };
+  const pres = await xml('ppt/presentation.xml');
+  if (!pres) throw new Error(t('officeBad'));
+  const sz = pathOf(pres.documentElement, 'sldSz');
+  const CX = num(sz?.getAttribute('cx'), 9144000), CY = num(sz?.getAttribute('cy'), 6858000);
+  const presRels = await relsOf('ppt/presentation.xml');
+  const slidePaths = kidsOf(pathOf(pres.documentElement, 'sldIdLst'), 'sldId').map(s => presRels[rAttr(s, 'id')]?.target).filter(Boolean);
+  if (!slidePaths.length) throw new Error(t('officeEmpty'));
+  const themeCache = new Map(), media = new Map(), docs = new Map();
+  const cached = async p => { if (!docs.has(p)) docs.set(p, { doc: await xml(p), rels: await relsOf(p) }); return docs.get(p); };
+  const mediaUrl = async p => {
+    if (!p) return null;
+    if (!media.has(p)) { const f = zip.file(p); if (!f) return null; const ext = p.split('.').pop().toLowerCase(); const type = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', svg: 'image/svg+xml', bmp: 'image/bmp', webp: 'image/webp' }[ext]; if (!type) return null; media.set(p, URL.createObjectURL(new Blob([await f.async('uint8array')], { type }))); }
+    return media.get(p);
+  };
+  const W = 1280, S = W / CX, H = Math.round(CY * S); // pixels per EMU
+  const pt = v => v * 12700 * S; // points -> px
+  try {
+    let n = 0;
+    for (const sp of slidePaths) {
+      await progress(t('officeSlide', { n: ++n, total: slidePaths.length }));
+      const slide = await cached(sp);
+      const layoutPath = Object.values(slide.rels).find(r => /slideLayout$/.test(r.type))?.target;
+      const layout = layoutPath ? await cached(layoutPath) : { doc: null, rels: {} };
+      const masterPath = Object.values(layout.rels).find(r => /slideMaster$/.test(r.type))?.target;
+      const master = masterPath ? await cached(masterPath) : { doc: null, rels: {} };
+      const themePath = Object.values(master.rels).find(r => /theme$/.test(r.type))?.target;
+      if (!themeCache.has(themePath)) {
+        const th = themePath ? await xml(themePath) : null; const colors = {}; const fonts = {};
+        const cs = th?.getElementsByTagNameNS('*', 'clrScheme')[0];
+        for (const c of cs ? cs.children : []) { const v = c.firstElementChild; colors[c.localName] = v?.localName === 'sysClr' ? (v.getAttribute('lastClr') || (v.getAttribute('val') === 'window' ? 'FFFFFF' : '000000')) : (v?.getAttribute('val') || '000000'); }
+        const fs = th?.getElementsByTagNameNS('*', 'fontScheme')[0];
+        fonts.major = pathOf(fs, 'majorFont', 'latin')?.getAttribute('typeface') || 'Calibri'; fonts.minor = pathOf(fs, 'minorFont', 'latin')?.getAttribute('typeface') || 'Calibri';
+        themeCache.set(themePath, { colors, fonts });
+      }
+      const theme = themeCache.get(themePath);
+      const tree = d => pathOf(d?.documentElement, 'cSld', 'spTree');
+      const phOf = el => pathOf(el, 'nvSpPr', 'nvPr', 'ph') || pathOf(el, 'nvPicPr', 'nvPr', 'ph') || pathOf(el, 'nvGraphicFramePr', 'nvPr', 'ph');
+      const phList = d => kidsOf(tree(d), 'sp').map(el => ({ el, ph: phOf(el) })).filter(x => x.ph);
+      const findPh = (list, ph) => {
+        const type = ph.getAttribute('type') || 'body', idx = ph.getAttribute('idx');
+        const norm = x => ({ ctrTitle: 'title', subTitle: 'body', obj: 'body' }[x] || x);
+        return (idx !== null && list.find(x => x.ph.getAttribute('idx') === idx)) || list.find(x => (x.ph.getAttribute('type') || 'body') === type) || list.find(x => norm(x.ph.getAttribute('type') || 'body') === norm(type)) || null;
+      };
+      const layoutPh = phList(layout.doc), masterPh = phList(master.doc);
+      const txStyles = pathOf(master.doc?.documentElement, 'txStyles');
+
+      const box = h(`<div class="ppt-slide" style="width:${W}px;height:${H}px"></div>`);
+      // background
+      let bg = null;
+      for (const d of [slide.doc, layout.doc, master.doc]) {
+        const b = pathOf(d?.documentElement, 'cSld', 'bg'); if (!b) continue;
+        const pr = kidOf(b, 'bgPr'), ref = kidOf(b, 'bgRef');
+        const blip = pr && pathOf(pr, 'blipFill', 'blip');
+        if (blip) { const rels = d === slide.doc ? slide.rels : d === layout.doc ? layout.rels : master.rels; const u = await mediaUrl(rels[rAttr(blip, 'embed')]?.target); if (u) { bg = `url("${u}") center/cover`; break; } }
+        bg = pr ? pptFill(pr, theme) : ref ? pptColor(ref, theme) : null; if (bg) break;
+      }
+      box.style.background = bg || '#' + (theme.colors.lt1 || 'FFFFFF');
+
+      const xf = (x, ctx) => ctx.map(x);
+      const drawTree = async (treeEl, rels, ctx, srcName) => {
+        for (const el of treeEl ? treeEl.children : []) {
+          const ph = phOf(el);
+          if (srcName !== 'slide' && ph) continue; // prompts like "Click to add title" are not content
+          const nm = el.localName;
+          if (nm === 'grpSp') {
+            const g = pathOf(el, 'grpSpPr', 'xfrm'); if (!g) { await drawTree(el, rels, ctx, srcName); continue; }
+            const off = kidOf(g, 'off'), ext = kidOf(g, 'ext'), co = kidOf(g, 'chOff'), ce = kidOf(g, 'chExt');
+            const ox = num(off?.getAttribute('x')), oy = num(off?.getAttribute('y')), ex = num(ext?.getAttribute('cx'), 1), ey = num(ext?.getAttribute('cy'), 1);
+            const cx = num(co?.getAttribute('x')), cy = num(co?.getAttribute('y')), cex = num(ce?.getAttribute('cx'), ex) || 1, cey = num(ce?.getAttribute('cy'), ey) || 1;
+            const inner = { map: r => ctx.map({ x: ox + (r.x - cx) * ex / cex, y: oy + (r.y - cy) * ey / cey, w: r.w * ex / cex, h: r.h * ey / cey }) };
+            await drawTree(el, rels, inner, srcName); continue;
+          }
+          if (!['sp', 'pic', 'cxnSp', 'graphicFrame'].includes(nm)) continue;
+          const spPr = kidOf(el, 'spPr');
+          let xfrm = pathOf(spPr, 'xfrm') || (nm === 'graphicFrame' ? kidOf(el, 'xfrm') : null);
+          const lph = ph && findPh(layoutPh, ph), mph = ph && findPh(masterPh, ph);
+          if (!xfrm && lph) xfrm = pathOf(lph.el, 'spPr', 'xfrm');
+          if (!xfrm && mph) xfrm = pathOf(mph.el, 'spPr', 'xfrm');
+          if (!xfrm) continue;
+          const off = kidOf(xfrm, 'off'), ext = kidOf(xfrm, 'ext');
+          const r = xf({ x: num(off?.getAttribute('x')), y: num(off?.getAttribute('y')), w: num(ext?.getAttribute('cx')), h: num(ext?.getAttribute('cy')) }, ctx);
+          const el2 = document.createElement('div'); el2.className = 'ppt-sp';
+          Object.assign(el2.style, { left: r.x * S + 'px', top: r.y * S + 'px', width: r.w * S + 'px', height: r.h * S + 'px' });
+          const rot = num(xfrm.getAttribute('rot')) / 60000, fh = xfrm.getAttribute('flipH') === '1', fv = xfrm.getAttribute('flipV') === '1';
+          if (rot || fh || fv) el2.style.transform = `rotate(${rot}deg)${fh ? ' scaleX(-1)' : ''}${fv ? ' scaleY(-1)' : ''}`;
+          const styleEl = kidOf(el, 'style');
+          const prst = pathOf(spPr, 'prstGeom')?.getAttribute('prst') || 'rect';
+          const ln = kidOf(spPr, 'ln'); let lineColor = null, lineW = 0;
+          if (ln && !kidOf(ln, 'noFill')) { lineColor = pptColor(kidOf(ln, 'solidFill'), theme) || (pathOf(styleEl, 'lnRef') ? pptColor(pathOf(styleEl, 'lnRef'), theme) : null); lineW = Math.max(1, num(ln.getAttribute('w'), 12700) * S); }
+          else if (!ln && pathOf(styleEl, 'lnRef') && num(pathOf(styleEl, 'lnRef').getAttribute('idx')) > 0) { lineColor = pptColor(pathOf(styleEl, 'lnRef'), theme); lineW = Math.max(1, 12700 * S); }
+          if (nm === 'cxnSp' || prst === 'line' || /Connector/.test(prst)) {
+            if (lineColor) el2.innerHTML = `<svg width="100%" height="100%" viewBox="0 0 ${Math.max(1, r.w * S)} ${Math.max(1, r.h * S)}" preserveAspectRatio="none" style="overflow:visible"><line x1="0" y1="0" x2="${r.w * S}" y2="${r.h * S}" stroke="${lineColor}" stroke-width="${lineW}"/></svg>`;
+            box.appendChild(el2); continue;
+          }
+          if (nm === 'pic') {
+            const blip = pathOf(el, 'blipFill', 'blip'); const u = await mediaUrl(rels[rAttr(blip, 'embed')]?.target);
+            if (u) {
+              const sr = pathOf(el, 'blipFill', 'srcRect'); const l = num(sr?.getAttribute('l')) / 1e5, tp = num(sr?.getAttribute('t')) / 1e5, rr = num(sr?.getAttribute('r')) / 1e5, b = num(sr?.getAttribute('b')) / 1e5;
+              const iw = 100 / Math.max(0.05, 1 - l - rr), ih = 100 / Math.max(0.05, 1 - tp - b);
+              el2.style.overflow = 'hidden';
+              el2.innerHTML = `<img src="${u}" alt="" style="position:absolute;width:${iw}%;height:${ih}%;left:${-l * iw}%;top:${-tp * ih}%">`;
+              if (prst === 'ellipse') el2.style.borderRadius = '50%';
+            }
+            box.appendChild(el2); continue;
+          }
+          if (nm === 'graphicFrame') {
+            const tbl = el.getElementsByTagNameNS('*', 'tbl')[0];
+            if (tbl) {
+              const cols = kidsOf(pathOf(tbl, 'tblGrid'), 'gridCol').map(c => num(c.getAttribute('w')) * S);
+              const rows = kidsOf(tbl, 'tr').map(tr => `<tr style="height:${num(tr.getAttribute('h')) * S}px">${kidsOf(tr, 'tc').filter(tc => tc.getAttribute('hMerge') !== '1' && tc.getAttribute('vMerge') !== '1').map(tc => {
+                const fill = pptFill(kidOf(tc, 'tcPr'), theme);
+                return `<td ${tc.getAttribute('gridSpan') ? `colspan="${tc.getAttribute('gridSpan')}"` : ''} ${tc.getAttribute('rowSpan') ? `rowspan="${tc.getAttribute('rowSpan')}"` : ''} style="${fill ? `background:${fill};` : ''}">${textHtml(kidOf(tc, 'txBody'), null, 'other')}</td>`;
+              }).join('')}</tr>`).join('');
+              el2.innerHTML = `<table class="ppt-tbl"><colgroup>${cols.map(w => `<col style="width:${w}px">`).join('')}</colgroup>${rows}</table>`;
+            }
+            box.appendChild(el2); continue;
+          }
+          // ordinary shape
+          const fill = pptFill(spPr, theme, styleEl);
+          if (fill && fill !== 'transparent') el2.style.background = fill;
+          if (lineColor) el2.style.border = `${lineW}px solid ${lineColor}`;
+          if (prst === 'ellipse') el2.style.borderRadius = '50%';
+          else if (prst === 'roundRect') el2.style.borderRadius = Math.min(r.w, r.h) * S * 0.17 + 'px';
+          const phType = ph ? (ph.getAttribute('type') || 'body') : null;
+          const cat = !ph ? 'other' : /title/i.test(phType) ? 'title' : ['dt', 'ftr', 'sldNum'].includes(phType) ? 'other' : 'body';
+          const body = kidOf(el, 'txBody');
+          if (body) el2.innerHTML += textHtml(body, [lph?.el, mph?.el], cat, pptColor(pathOf(styleEl, 'fontRef'), theme));
+          box.appendChild(el2);
+        }
+      };
+      // Text with PowerPoint's inheritance: shape -> layout placeholder -> master placeholder -> master text styles
+      function textHtml(body, inherit, cat, styleColor) {
+        if (!body) return '';
+        const bp = kidOf(body, 'bodyPr'); const fit = kidOf(bp, 'normAutofit'); const fs = num(fit?.getAttribute('fontScale'), 100000) / 100000;
+        const anchorOf = b => kidOf(b, 'bodyPr')?.getAttribute('anchor');
+        const anchor = bp?.getAttribute('anchor') || (inherit || []).map(e => anchorOf(kidOf(e, 'txBody'))).find(Boolean) || (cat === 'title' ? 'ctr' : 't');
+        const ins = k => num(bp?.getAttribute(k), k === 'lIns' || k === 'rIns' ? 91440 : 45720) * S;
+        const lists = [kidOf(body, 'lstStyle'), ...(inherit || []).filter(Boolean).map(e => pathOf(e, 'txBody', 'lstStyle')), txStyles && kidOf(txStyles, { title: 'titleStyle', body: 'bodyStyle', other: 'otherStyle' }[cat])];
+        const lvlPr = lvl => lists.map(l => kidOf(l, `lvl${lvl + 1}pPr`)).filter(Boolean);
+        const pick = (chain, fn) => { for (const c of chain) { const v = fn(c); if (v !== null && v !== undefined) return v; } return null; };
+        const font = cat === 'title' ? theme.fonts.major : theme.fonts.minor;
+        let html = '';
+        for (const p of kidsOf(body, 'p')) {
+          const pPr = kidOf(p, 'pPr'); const lvl = num(pPr?.getAttribute('lvl'));
+          const chain = [pPr, ...lvlPr(lvl)].filter(Boolean);
+          const algn = pick(chain, c => c.getAttribute('algn')) || 'l';
+          const rtl = pick(chain, c => c.getAttribute('rtl')) === '1';
+          const marL = num(pick(chain, c => c.getAttribute('marL'))) * S, indent = num(pick(chain, c => c.getAttribute('indent'))) * S;
+          const bu = pick(chain, c => kidOf(c, 'buNone') ? '' : kidOf(c, 'buChar') ? kidOf(c, 'buChar').getAttribute('char') : kidOf(c, 'buAutoNum') ? '•' : null);
+          const lnPct = pick(chain, c => pathOf(c, 'lnSpc', 'spcPct')?.getAttribute('val'));
+          const before = pick(chain, c => pathOf(c, 'spcBef', 'spcPts')?.getAttribute('val'));
+          const defR = chain.map(c => kidOf(c, 'defRPr')).filter(Boolean);
+          let runs = '', firstSize = null;
+          const runs0 = [...p.children].filter(c => ['r', 'br', 'fld'].includes(c.localName));
+          for (const r of runs0) {
+            if (r.localName === 'br') { runs += '<br>'; continue; }
+            const rPr = kidOf(r, 'rPr'); const rc = [rPr, ...defR].filter(Boolean);
+            const size = num(pick(rc, c => c.getAttribute('sz')), cat === 'title' ? 4400 : 1800) / 100 * fs;
+            firstSize = firstSize || size;
+            const b = pick(rc, c => c.getAttribute('b')) === '1', it = pick(rc, c => c.getAttribute('i')) === '1', u = (pick(rc, c => c.getAttribute('u')) || 'none') !== 'none';
+            const near = [rPr, kidOf(pPr, 'defRPr'), kidOf(kidOf(lists[0], `lvl${lvl + 1}pPr`), 'defRPr')].filter(Boolean);
+            const color = pick(near, c => pptColor(kidOf(c, 'solidFill'), theme)) || styleColor || pick(rc, c => pptColor(kidOf(c, 'solidFill'), theme)) || '#' + (theme.colors.dk1 || '000000');
+            const face = pick(rc, c => kidOf(c, 'latin')?.getAttribute('typeface'));
+            const fam = face && !face.startsWith('+') ? face : face === '+mj-lt' ? theme.fonts.major : face === '+mn-lt' ? theme.fonts.minor : font;
+            runs += `<span style="font-size:${pt(size)}px;color:${color};font-family:'${esc(fam)}',Calibri,Arial,sans-serif;${b ? 'font-weight:700;' : ''}${it ? 'font-style:italic;' : ''}${u ? 'text-decoration:underline;' : ''}">${esc(kidOf(r, 't')?.textContent || '')}</span>`;
+          }
+          const endSize = num(pick([kidOf(p, 'endParaRPr'), ...defR].filter(Boolean), c => c.getAttribute('sz')), cat === 'title' ? 4400 : 1800) / 100 * fs;
+          const fsz = pt(firstSize || endSize);
+          const bullet = bu && runs ? `<span class="ppt-bu" style="width:${Math.max(0, -indent)}px;margin-inline-start:${indent}px">${esc(bu)}</span>` : '';
+          html += `<div class="ppt-p" dir="${rtl ? 'rtl' : 'auto'}" style="text-align:${{ ctr: 'center', r: 'right', just: 'justify', l: rtl ? 'right' : 'left' }[algn] || 'left'};padding-inline-start:${marL + (bullet ? 0 : 0)}px;${!bullet && indent ? `text-indent:${indent}px;` : ''}font-size:${fsz}px;line-height:${lnPct ? num(lnPct) / 100000 * 1.2 * fs : 1.2};${before ? `margin-top:${pt(num(before) / 100)}px;` : ''}">${bullet}${runs || '&#8203;'}</div>`;
+        }
+        return `<div class="ppt-tx" style="padding:${ins('tIns')}px ${ins('rIns')}px ${ins('bIns')}px ${ins('lIns')}px;justify-content:${{ t: 'flex-start', ctr: 'center', b: 'flex-end' }[anchor] || 'flex-start'}">${html}</div>`;
+      }
+      const ident = { map: r => r };
+      const show = d => d?.documentElement?.getAttribute('showMasterSp') !== '0';
+      if (show(slide.doc) && show(layout.doc)) await drawTree(tree(master.doc), master.rels, ident, 'master');
+      if (show(slide.doc)) await drawTree(tree(layout.doc), layout.rels, ident, 'layout');
+      await drawTree(tree(slide.doc), slide.rels, ident, 'slide');
+
+      const { host, done } = officeHost(W);
+      try {
+        host.appendChild(box);
+        await Promise.all([...box.querySelectorAll('img')].map(i => i.complete ? 0 : new Promise(r => { i.onload = i.onerror = r; })));
+        await document.fonts?.ready;
+        const canvas = await snapEl(box, 1.5, W, H);
+        await addCanvasPage(doc, canvas, CX / 12700, CY / 12700);
+      } finally { done(); }
+    }
+  } finally { for (const u of media.values()) URL.revokeObjectURL(u); }
+}
+
+const OFFICE_ACCEPT = '.docx,.xlsx,.xlsm,.xls,.ods,.csv,.pptx';
+async function officeToPdf(file) {
+  const ext = file.name.split('.').pop().toLowerCase();
+  const buf = await file.arrayBuffer();
+  const doc = await PDFDocument.create();
+  try {
+    if (ext === 'docx') await docxToPdf(buf, doc);
+    else if (['xlsx', 'xlsm', 'xls', 'ods', 'csv'].includes(ext)) await xlsxToPdf(buf, doc);
+    else if (ext === 'pptx') await pptxToPdf(buf, doc);
+    else throw new Error(t('officeOld', { name: file.name }));
+  } catch (e) {
+    if (e.message && (e.message === t('officeOld', { name: file.name }) || e.message === t('officeEmpty') || e.message === t('loadFailed'))) throw e;
+    console.error(e); throw new Error(t('officeBadFile', { name: file.name }));
+  }
+  doc.setTitle(baseName(file.name));
+  return doc.save();
+}
+
+/* Word, Excel, PowerPoint -> PDF */
+function toolOffice2Pdf() {
+  const v = toolShell('office2pdf'); v.zipName = 'converted.zip';
+  const body = v.querySelector('.body');
+  const items = [];
+  const add = fs => { for (const f of fs) items.push({ name: f.name, meta: fmtSize(f.size), file: f }); render(); };
+  const render = () => {
+    body.innerHTML = '';
+    if (!items.length) body.appendChild(dropZone({ accept: OFFICE_ACCEPT, multiple: true, label: t('chooseOffice'), onFiles: add }));
+    else {
+      body.appendChild(fileList(items, render));
+      const row = h('<div class="btn-row"></div>');
+      row.appendChild(addMoreButton(OFFICE_ACCEPT, add));
+      const go = h(`<button class="btn primary">${esc(t('convertBtn'))}</button>`); row.appendChild(go);
+      body.appendChild(row);
+      go.addEventListener('click', () => run(v, async () => {
+        const outs = [];
+        for (const it of items) { await progress(t('officeConverting', { name: it.name })); outs.push({ name: baseName(it.name) + '.pdf', data: await officeToPdf(it.file) }); }
+        await showResult(v, outs);
+      }));
+    }
+    body.appendChild(h(`<p class="hint">${esc(t('officeHint'))}</p>`));
+  };
+  render();
+  return v;
+}
+
+/* PDF -> Word / Excel / PowerPoint */
+/** Lines of text on a page: [{base, size, left, right, segs:[{text,left,right,bold,font}]}] */
+async function pdfTextLines(js, n, gapK) {
+  const a = await edAnalyse(js, n, gapK);
+  const lines = [];
+  for (const r of [...a.runs].sort((p, q) => p.base - q.base || p.left - q.left)) {
+    const l = lines.find(x => Math.abs(x.base - r.base) < Math.max(x.size, r.size) * 0.35);
+    if (l) { l.segs.push(r); l.left = Math.min(l.left, r.left); l.right = Math.max(l.right, r.right); l.size = Math.max(l.size, r.size); }
+    else lines.push({ base: r.base, size: r.size, left: r.left, right: r.right, segs: [r] });
+  }
+  for (const l of lines) { l.rtl = hasArabic(l.segs.map(s => s.text).join('')); l.segs.sort((p, q) => l.rtl ? q.left - p.left : p.left - q.left); }
+  lines.sort((p, q) => p.base - q.base);
+  return { lines, imgs: a.imgs, vw: a.vw, vh: a.vh };
+}
+const xmlEsc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+async function cropPageImage(js, n, r, vw) {
+  const big = await renderPage(js, n, { scale: Math.min(3, 1400 / Math.max(r.w, r.h, 1)), maxSide: 4000 });
+  const s = big.canvas.width / vw;
+  const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(r.w * s)); c.height = Math.max(1, Math.round(r.h * s));
+  c.getContext('2d').drawImage(big.canvas, Math.round(r.x * s), Math.round(r.y * s), c.width, c.height, 0, 0, c.width, c.height);
+  const blob = await canvasBlob(c, 'image/jpeg', 0.88);
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+async function pdfToDocx(js) {
+  const zip = new JSZip(); const body = []; const rels = []; let imgId = 0;
+  let pageW = 595, pageH = 842, marginL = 72;
+  const fontName = f => ({ serif: 'Times New Roman', mono: 'Courier New' }[f] || 'Arial');
+  const picXml = (rid, id, cxEmu, cyEmu) => `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cxEmu}" cy="${cyEmu}"/><wp:docPr id="${id}" name="Picture ${id}"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="${id}" name="image${id}.jpeg"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cxEmu}" cy="${cyEmu}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
+  const addPic = (bytes, wPt, hPt, maxW) => {
+    const id = ++imgId, rid = 'rIdImg' + id;
+    zip.file(`word/media/image${id}.jpeg`, bytes);
+    rels.push(`<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image${id}.jpeg"/>`);
+    const k = Math.min(1, maxW / wPt);
+    body.push(picXml(rid, id, Math.round(wPt * k * 12700), Math.round(hPt * k * 12700)));
+  };
+  for (let n = 1; n <= js.numPages; n++) {
+    await progress(t('processingPage', { n, total: js.numPages }));
+    const { lines, imgs, vw, vh } = await pdfTextLines(js, n);
+    if (n === 1) { pageW = vw; pageH = vh; marginL = Math.max(36, Math.min(90, Math.min(...lines.map(l => l.left), 72))); }
+    const contentW = pageW - marginL * 2;
+    if (n > 1) body.push('<w:p><w:r><w:br w:type="page"/></w:r></w:p>');
+    if (!lines.length) { // a scanned page: keep it as a picture
+      addPic(await cropPageImage(js, n, { x: 0, y: 0, w: vw, h: vh }, vw), vw, vh, contentW);
+      continue;
+    }
+    // paragraphs and pictures in reading order
+    const blocks = [];
+    let para = null;
+    for (const l of lines) {
+      const prev = para && para.lines[para.lines.length - 1];
+      const center = Math.abs((l.left + l.right) / 2 - vw / 2) < vw * 0.04 && l.left > vw * 0.15;
+      const tabbed = l => l.segs.some((s, i) => i && (l.rtl ? l.segs[i - 1].left - s.right : s.left - l.segs[i - 1].right) > s.size * 1.5);
+      const join = prev && !tabbed(l) && !tabbed(prev) && !para.center && !center && l.base - prev.base < prev.size * 1.8 && Math.abs(l.size - prev.size) < 1 && (l.rtl ? Math.abs(l.right - para.right) < l.size * 2 : Math.abs(l.left - para.left) < l.size * 2.5);
+      if (join) { para.lines.push(l); para.right = Math.max(para.right, l.right); }
+      else { para = { lines: [l], left: l.left, right: l.right, center, rtl: l.rtl, y: l.base - l.size, gap: prev ? l.base - prev.base - prev.size * 1.2 : 0 }; blocks.push(para); }
+    }
+    for (const r of imgs) blocks.push({ img: r, y: r.y });
+    blocks.sort((p, q) => p.y - q.y);
+    for (const b of blocks) {
+      if (b.img) { addPic(await cropPageImage(js, n, b.img, vw), b.img.w, b.img.h, contentW); continue; }
+      const runs = [];
+      b.lines.forEach((l, li) => {
+        if (li) runs.push({ text: ' ' });
+        l.segs.forEach((s, si) => {
+          if (si) { const gap = l.rtl ? l.segs[si - 1].left - s.right : s.left - l.segs[si - 1].right; runs.push(gap > s.size * 1.5 ? { tab: true } : { text: ' ' }); }
+          runs.push({ text: s.text, size: s.size, bold: s.bold, font: s.font });
+        });
+      });
+      const ind = !b.rtl && !b.center && b.left - marginL > 12 ? `<w:ind w:left="${Math.round((b.left - marginL) * 20)}"/>` : '';
+      const before = Math.max(0, Math.min(400, Math.round(b.gap * 20)));
+      body.push(`<w:p><w:pPr>${b.rtl ? '<w:bidi/>' : ''}<w:spacing w:before="${before}" w:after="0" w:line="${b.lines.length > 1 ? Math.round(Math.min(2, Math.max(1, (b.lines[1].base - b.lines[0].base) / b.lines[0].size / 1.15)) * 240) : 240}" w:lineRule="auto"/>${ind}${b.center ? '<w:jc w:val="center"/>' : ''}</w:pPr>${runs.map(r => r.tab ? '<w:r><w:tab/></w:r>' : r.size ? `<w:r><w:rPr><w:rFonts w:ascii="${fontName(r.font)}" w:hAnsi="${fontName(r.font)}" w:cs="${fontName(r.font)}"/>${r.bold ? '<w:b/><w:bCs/>' : ''}${b.rtl ? '<w:rtl/>' : ''}<w:sz w:val="${Math.max(2, Math.round(r.size * 2))}"/><w:szCs w:val="${Math.max(2, Math.round(r.size * 2))}"/></w:rPr><w:t xml:space="preserve">${xmlEsc(r.text)}</w:t></w:r>` : `<w:r><w:t xml:space="preserve">${xmlEsc(r.text)}</w:t></w:r>`).join('')}</w:p>`);
+    }
+  }
+  const land = pageW > pageH;
+  body.push(`<w:sectPr><w:pgSz w:w="${Math.round(pageW * 20)}" w:h="${Math.round(pageH * 20)}"${land ? ' w:orient="landscape"' : ''}/><w:pgMar w:top="1000" w:right="${Math.round(marginL * 20)}" w:bottom="1000" w:left="${Math.round(marginL * 20)}" w:header="500" w:footer="500" w:gutter="0"/></w:sectPr>`);
+  zip.file('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="jpeg" ContentType="image/jpeg"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>');
+  zip.file('_rels/.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
+  zip.file('word/_rels/document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>${rels.join('')}</Relationships>`);
+  zip.file('word/styles.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial" w:eastAsia="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>');
+  zip.file('word/document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body>${body.join('')}</w:body></w:document>`);
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+}
+
+async function pdfToXlsx(js, oneSheet) {
+  await needOffice('xlsx.full.min.js');
+  const XLSX = window.XLSX; const wb = XLSX.utils.book_new();
+  let all = [], anyRtl = false, anyText = false;
+  const toVal = s => {
+    const a = s.trim().replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/٫/g, '.').replace(/٬/g, ',');
+    if (/^[-+(]?\$?[\d,]*\.?\d+\)?%?$/.test(a) && /\d/.test(a) && !/^0\d/.test(a)) { let n = +a.replace(/[,$()%+]/g, ''); if (/^\(.*\)$/.test(a)) n = -n; if (a.endsWith('%')) n /= 100; if (isFinite(n)) return n; }
+    return s;
+  };
+  for (let n = 1; n <= js.numPages; n++) {
+    await progress(t('processingPage', { n, total: js.numPages }));
+    const { lines, vw } = await pdfTextLines(js, n, 0.6);
+    if (!lines.length) continue; anyText = true;
+    // find columns: bands of the page that text in many lines overlaps (works for left- and right-aligned cells)
+    const rtl = lines.filter(l => l.rtl).length > lines.length / 2; anyRtl = anyRtl || rtl;
+    // columns: learn the gaps between cells from the most common row shape, then sort every cell into them
+    const counts = {}; lines.forEach(l => { if (l.segs.length > 1) counts[l.segs.length] = (counts[l.segs.length] || 0) + 1; });
+    const k = +Object.keys(counts).sort((p, q) => counts[q] - counts[p] || q - p)[0] || 1;
+    const med = a => { const v = [...a].sort((p, q) => p - q); return v[Math.floor(v.length / 2)]; };
+    const bounds = [];
+    const ref = lines.filter(l => l.segs.length === k).map(l => [...l.segs].sort((p, q) => p.left - q.left));
+    for (let i = 0; i < k - 1; i++) { const R = Math.max(...ref.map(sg => sg[i].right)), L = Math.min(...ref.map(sg => sg[i + 1].left)); bounds.push(R < L ? R + 0.5 : med(ref.map(sg => (sg[i].right + sg[i + 1].left) / 2))); }
+    const colOf = sg => { const c = (sg.left + sg.right) / 2; const i = bounds.filter(b => b < c).length; return rtl ? k - 1 - i : i; };
+    const cols = { length: k };
+    const rows = lines.map(l => { const row = []; for (const s of l.segs) { const c = colOf(s); row[c] = row[c] ? row[c] + ' ' + s.text : s.text; } return Array.from(row, x => x === undefined ? '' : toVal(x)); });
+    if (oneSheet) { all.push(...rows, []); continue; }
+    const ws = XLSX.utils.aoa_to_sheet(rows);
+    ws['!cols'] = Array.from({ length: cols.length }, (_, i) => ({ wch: Math.min(60, Math.max(6, ...rows.map(r => String(r[i] ?? '').length + 2))) }));
+    XLSX.utils.book_append_sheet(wb, ws, t('page', { n }).slice(0, 31));
+  }
+  if (!anyText) throw new Error(t('noTextLayer'));
+  if (oneSheet) { const ws = XLSX.utils.aoa_to_sheet(all); const w = Math.max(...all.map(r => r.length)); ws['!cols'] = Array.from({ length: w }, (_, i) => ({ wch: Math.min(60, Math.max(6, ...all.map(r => String(r[i] ?? '').length + 2))) })); XLSX.utils.book_append_sheet(wb, ws, 'PDF'); }
+  if (anyRtl) wb.Workbook = { Views: [{ RTL: true }] };
+  return XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
+}
+
+async function pdfToPptx(js) {
+  await needOffice('pptxgen.min.js');
+  const pptx = new window.PptxGenJS();
+  const first = await (await js.getPage(1)).getViewport({ scale: 1 });
+  const W = first.width / 72, H = first.height / 72;
+  pptx.defineLayout({ name: 'PDF', width: W, height: H }); pptx.layout = 'PDF';
+  for (let n = 1; n <= js.numPages; n++) {
+    await progress(t('processingPage', { n, total: js.numPages }));
+    const r = await renderPage(js, n, { width: 1920 });
+    const url = r.canvas.toDataURL('image/jpeg', 0.88);
+    const k = Math.min(W / (r.width / 72), H / (r.height / 72)); const w = r.width / 72 * k, hh = r.height / 72 * k;
+    const slide = pptx.addSlide();
+    slide.addImage({ data: url, x: (W - w) / 2, y: (H - hh) / 2, w, h: hh });
+    try { const tc = await (await js.getPage(n)).getTextContent(); const txt = tc.items.map(i => i.str + (i.hasEOL ? '\n' : '')).join('').trim(); if (txt) slide.addNotes(txt); } catch {}
+  }
+  return pptx.write({ outputType: 'uint8array' });
+}
+
+function toolPdf2Office(id) {
+  const v = toolShell(id);
+  const body = v.querySelector('.body');
+  singlePdf(body, async (file, bytes) => {
+    const js = await loadJs(bytes);
+    const ui = h(`<div style="margin-top:14px">
+        ${id === 'pdf2excel' ? `<div class="field"><span>${esc(t('xlSheets'))}</span>${seg('sheets', [['page', t('xlPerPage')], ['one', t('xlOne')]], 'page')}</div>` : ''}
+        <p class="hint">${esc(t('hint_' + id))}</p>
+        <div class="btn-row"><button class="btn primary" data-go>${esc(t('convertBtn'))}</button></div></div>`);
+    body.appendChild(ui);
+    ui.querySelector('[data-go]').addEventListener('click', () => run(v, async () => {
+      const name = baseName(file.name);
+      if (id === 'pdf2word') await showResult(v, [{ name: name + '.docx', data: await pdfToDocx(js), type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }]);
+      else if (id === 'pdf2excel') await showResult(v, [{ name: name + '.xlsx', data: new Uint8Array(await pdfToXlsx(js, val(ui, 'sheets') === 'one')), type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }]);
+      else await showResult(v, [{ name: name + '.pptx', data: await pdfToPptx(js), type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' }]);
+    }));
+  });
+  return v;
 }
 
 /* ---------------- home: search + recently used ---------------- */

@@ -2,15 +2,16 @@
 // APP cache: the site itself (refreshed in the background, so updates arrive).
 // LIB cache: the PDF/OCR/password engines in lib/. These never change for a given
 // version, so they are served straight from the cache and kept across site updates.
-const APP = 'pdf-tools-app-v6';
+const APP = 'pdf-tools-app-v7';
 const LIB = 'pdf-tools-lib-1';
 const APP_FILES = ['./', 'index.html', 'style.css', 'app.js', 'i18n.js', 'icon.svg', 'icon-192.png', 'icon-512.png', 'manifest.webmanifest'];
 const CORE_LIBS = ['lib/pdf-lib.min.js', 'lib/jszip.min.js', 'lib/pdf.min.mjs', 'lib/pdf.worker.min.mjs'];
-// Everything needed for every tool to work with no internet (about 17 MB, downloaded once).
+// Everything needed for every tool to work with no internet (about 19 MB, downloaded once).
 const ALL_LIBS = [...CORE_LIBS, 'lib/qpdf/qpdf.js', 'lib/qpdf/qpdf.wasm',
   'lib/tesseract/tesseract.min.js', 'lib/tesseract/worker.min.js',
   'lib/tesseract/tesseract-core-lstm.wasm.js', 'lib/tesseract/tesseract-core-simd-lstm.wasm.js',
-  'lib/tessdata/ara.traineddata.gz', 'lib/tessdata/eng.traineddata.gz'];
+  'lib/tessdata/ara.traineddata.gz', 'lib/tessdata/eng.traineddata.gz',
+  'lib/office/docx-preview.min.js', 'lib/office/html2canvas-pro.min.js', 'lib/office/xlsx.full.min.js', 'lib/office/pptxgen.min.js'];
 const abs = p => new URL(p, self.registration.scope).href;
 
 self.addEventListener('install', e => {
