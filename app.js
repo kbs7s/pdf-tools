@@ -1073,6 +1073,8 @@ function toolUnlock() {
 
 /* OCR */
 let tesseractLoaded = null;
+const OCR_LANGS = [['ara', 'العربية'], ['eng', 'English'], ['fas', 'فارسی'], ['kmr', 'Kurdî (Kurmancî)'], ['tur', 'Türkçe'], ['fra', 'Français']];
+function ocrChosen() { try { const v = (localStorage.getItem('ocrLangs') || '').split('+').filter(k => OCR_LANGS.some(x => x[0] === k)); if (v.length) return v; } catch {} return ['ara', 'eng']; }
 function toolOcr() {
   const v = toolShell('ocr');
   const body = v.querySelector('.body');
@@ -1097,14 +1099,18 @@ function toolOcr() {
     list.querySelector('[data-change]').addEventListener('click', () => route(true));
     const opts = h(`<div>
         <div class="field" style="margin-top:14px"><span>${esc(t('ocrLangs'))}</span>
-          <div class="seg"><label><input type="checkbox" name="ara" checked>العربية</label><label><input type="checkbox" name="eng" checked>English</label></div></div>
+          <div class="seg">${OCR_LANGS.map(([k, label]) => `<label><input type="checkbox" name="lang_${k}" ${ocrChosen().includes(k) ? 'checked' : ''}>${label}</label>`).join('')}</div>
+          <p class="hint">${esc(t('ocrKurdish'))}</p></div>
+        ${js ? `<label class="check" style="margin-top:12px"><input type="checkbox" name="skipText" checked> ${esc(t('ocrSkip'))}</label>` : ''}
         <div class="field" style="margin-top:12px"><span>${esc(t('ocrOutput'))}</span>
           ${seg('out', [['pdf', t('ocrSearchable')], ['txt', t('ocrText')]], 'pdf')}</div>
         <p class="hint">${esc(t('ocrHint'))}</p>
         <div class="btn-row"><button class="btn primary" data-go>${esc(t('ocrBtn'))}</button></div></div>`);
     opts.querySelector('[data-go]').addEventListener('click', () => run(v, async () => {
-      const langs = ['ara', 'eng'].filter(l => opts.querySelector(`[name=${l}]`).checked);
+      const langs = OCR_LANGS.map(x => x[0]).filter(l => opts.querySelector(`[name=lang_${l}]`).checked);
       if (!langs.length) throw new Error(t('ocrPickLang'));
+      try { localStorage.setItem('ocrLangs', langs.join('+')); } catch {}
+      const skipText = !!opts.querySelector('[name=skipText]')?.checked;
       const wantPdf = val(opts, 'out') === 'pdf';
       await progress(t('ocrLoading'));
       if (!tesseractLoaded) tesseractLoaded = loadScript(libUrl('tesseract/tesseract.min.js'));
@@ -1128,6 +1134,12 @@ function toolOcr() {
         for (let i = 0; i < count; i++) {
           pageNo = i + 1;
           busyText.textContent = t('ocrPage', { n: pageNo, total: count });
+          if (js && skipText) {
+            // pages that already have real text are kept as they are
+            const tc = await (await js.getPage(i + 1)).getTextContent();
+            const existing = tc.items.map(x => x.str + (x.hasEOL ? '\n' : ' ')).join('');
+            if (existing.replace(/\s/g, '').length > 25) { texts.push(existing); continue; }
+          }
           let canvas, vw, vh;
           if (js) { const r = await renderPage(js, i + 1, { scale: 300 / 72, maxSide: 3500 }); canvas = r.canvas; vw = r.width; vh = r.height; }
           else { canvas = await imageToCanvas(imgs[i], 3500); vw = 595.28; vh = vw * canvas.height / canvas.width; }
