@@ -57,7 +57,7 @@ export const STRINGS = {
     splitBtn: 'Split',
     badRange: 'Check the page numbers: "{r}" is not valid (this PDF has {total} pages).',
 
-    orgHint: 'Drag pages to reorder (or use the arrows). Changes are saved when you press Save.',
+    orgHint: 'Drag pages to reorder (on a phone, press and hold a page, then drag it), or use the arrows. Changes are saved when you press Save.',
     rotLeft: 'Rotate left',
     rotRight: 'Rotate right',
     rotAllLeft: 'All left',
@@ -253,6 +253,7 @@ export const STRINGS = {
     cmpNoText: 'One of the files has no text (it is probably a scan), so the pages are compared visually.', cmpTooDifferent: 'These files are too different to compare word by word, so the pages are compared visually.',
     cmpMode: 'Show', cmpText: 'Text changes', cmpPixels: 'Visual differences', cmpReport: 'Download comparison report',
     cmpLegend: 'Red = removed from the original. Green = added in the new version. Tap a change in the list below to jump to it.',
+    theme_auto: 'Theme: follows your device', theme_dark: 'Theme: dark', theme_light: 'Theme: light',
     t_view: 'Read PDF', d_view: 'Open, read and search inside a PDF',
     t_nup: 'Pages per sheet', d_nup: '2 or 4 pages on one sheet, or a booklet',
     t_stamp: 'Add image or stamp', d_stamp: 'Put a logo, stamp or photo on pages',
@@ -352,7 +353,7 @@ export const STRINGS = {
     splitBtn: 'تقسيم',
     badRange: 'تحقق من أرقام الصفحات: "{r}" غير صحيح (عدد صفحات الملف {total}).',
 
-    orgHint: 'اسحب الصفحات لإعادة ترتيبها (أو استخدم الأسهم). تُحفظ التغييرات عند الضغط على حفظ.',
+    orgHint: 'اسحب الصفحات لإعادة ترتيبها (على الهاتف: اضغط مطولًا على الصفحة ثم اسحبها)، أو استخدم الأسهم. تُحفظ التغييرات عند الضغط على حفظ.',
     rotLeft: 'تدوير لليسار',
     rotRight: 'تدوير لليمين',
     rotAllLeft: 'الكل لليسار',
@@ -548,6 +549,7 @@ export const STRINGS = {
     cmpNoText: 'أحد الملفين لا يحتوي على نص (غالبًا صورة ممسوحة)، لذلك تتم مقارنة الصفحات بصريًا.', cmpTooDifferent: 'الملفان مختلفان كثيرًا ولا يمكن مقارنتهما كلمة بكلمة، لذلك تتم مقارنة الصفحات بصريًا.',
     cmpMode: 'اعرض', cmpText: 'تغييرات النص', cmpPixels: 'الفروقات المرئية', cmpReport: 'تنزيل تقرير المقارنة',
     cmpLegend: 'الأحمر = حُذف من الأصل. الأخضر = أُضيف في النسخة الجديدة. اضغط على أي تغيير في القائمة أدناه للانتقال إليه.',
+    theme_auto: 'المظهر: حسب جهازك', theme_dark: 'المظهر: داكن', theme_light: 'المظهر: فاتح',
     t_view: 'قراءة PDF', d_view: 'افتح الملف واقرأه وابحث داخله',
     t_nup: 'عدة صفحات في ورقة', d_nup: 'صفحتان أو أربع في ورقة واحدة، أو كتيّب',
     t_stamp: 'إضافة صورة أو ختم', d_stamp: 'ضع شعارًا أو ختمًا أو صورة على الصفحات',

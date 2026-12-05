@@ -20,6 +20,7 @@ function applyLang() {
   document.querySelectorAll('[data-i18n]').forEach(n => { n.textContent = t(n.dataset.i18n); });
   document.getElementById('langBtn').textContent = t('langOther');
   document.title = t('appName');
+  if (document.getElementById('themeBtn')) applyTheme();
 }
 document.getElementById('langBtn').addEventListener('click', () => {
   lang = lang === 'ar' ? 'en' : 'ar';
@@ -27,6 +28,28 @@ document.getElementById('langBtn').addEventListener('click', () => {
   applyLang();
   route(true);
 });
+
+/* ---------------- light / dark ---------------- */
+const THEME_ICONS = {
+  auto: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg>',
+  dark: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>',
+  light: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+};
+function applyTheme() {
+  const th = document.documentElement.dataset.theme || 'auto';
+  const b = document.getElementById('themeBtn');
+  b.innerHTML = THEME_ICONS[th]; b.title = t('theme_' + th); b.setAttribute('aria-label', t('theme_' + th));
+  const dark = th === 'dark' || (th === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.querySelector('meta[name=theme-color]')?.setAttribute('content', dark ? '#1b1f27' : '#d6453d');
+}
+document.getElementById('themeBtn').addEventListener('click', () => {
+  const order = ['auto', 'dark', 'light'];
+  const next = order[(order.indexOf(document.documentElement.dataset.theme || 'auto') + 1) % 3];
+  if (next === 'auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = next;
+  try { if (next === 'auto') localStorage.removeItem('theme'); else localStorage.setItem('theme', next); } catch {}
+  applyTheme();
+});
+matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', applyTheme);
 
 /* ---------------- helpers ---------------- */
 const $app = document.getElementById('app');
@@ -523,6 +546,7 @@ function toolOrganize(id) {
           if (a === 'fwd' && idx < pages.length - 1) [pages[idx + 1], pages[idx]] = [pages[idx], pages[idx + 1]];
           draw();
         });
+        touchDrag(card, grid, to => { if (to === idx) return; const [m] = pages.splice(idx, 1); pages.splice(to, 0, m); draw(); });
         card.addEventListener('dragstart', e => { dragFrom = idx; card.classList.add('dragging'); e.dataTransfer.effectAllowed = 'move'; try { e.dataTransfer.setData('text/plain', String(idx)); } catch {} });
         card.addEventListener('dragend', () => card.classList.remove('dragging'));
         card.addEventListener('dragover', e => { e.preventDefault(); card.classList.add('drop-target'); });
@@ -548,6 +572,46 @@ function toolOrganize(id) {
     draw();
   });
   return v;
+}
+
+/** Long-press a card on a touch screen, then drag it to a new place in the grid. */
+function touchDrag(card, grid, onDrop) {
+  card.addEventListener('touchstart', e => {
+    if (e.touches.length !== 1 || e.target.closest('button')) return;
+    const t0 = e.touches[0]; const sx = t0.clientX, sy = t0.clientY;
+    let active = false, ghost = null, target = null, lastY = sy;
+    const cards = () => [...grid.children];
+    const timer = setTimeout(() => {
+      active = true; navigator.vibrate?.(15);
+      const r = card.getBoundingClientRect();
+      ghost = card.cloneNode(true); ghost.classList.add('pg-ghost');
+      Object.assign(ghost.style, { width: r.width + 'px', height: r.height + 'px', left: r.left + 'px', top: r.top + 'px' });
+      ghost._dx = sx - r.left; ghost._dy = sy - r.top;
+      document.body.appendChild(ghost); card.classList.add('dragging');
+    }, 280);
+    let scroller = null;
+    const move = ev => {
+      const p = ev.touches[0];
+      if (!active) { if (Math.hypot(p.clientX - sx, p.clientY - sy) > 10) end(); return; }
+      ev.preventDefault();
+      lastY = p.clientY;
+      ghost.style.left = p.clientX - ghost._dx + 'px'; ghost.style.top = p.clientY - ghost._dy + 'px';
+      const under = document.elementFromPoint(p.clientX, p.clientY)?.closest('.pg');
+      cards().forEach(c => c.classList.toggle('drop-target', c === under && c !== card));
+      target = under && grid.contains(under) ? cards().indexOf(under) : target;
+      if (!scroller) scroller = setInterval(() => { const edge = 70; if (lastY < edge) window.scrollBy(0, -12); else if (lastY > innerHeight - edge) window.scrollBy(0, 12); }, 16);
+    };
+    const end = () => {
+      clearTimeout(timer); clearInterval(scroller);
+      document.removeEventListener('touchmove', move); document.removeEventListener('touchend', end); document.removeEventListener('touchcancel', end);
+      if (!active) return;
+      ghost?.remove(); card.classList.remove('dragging'); cards().forEach(c => c.classList.remove('drop-target'));
+      if (target !== null && target >= 0) onDrop(target);
+    };
+    document.addEventListener('touchmove', move, { passive: false });
+    document.addEventListener('touchend', end); document.addEventListener('touchcancel', end);
+  }, { passive: true });
+  card.addEventListener('contextmenu', e => { if (card.classList.contains('dragging')) e.preventDefault(); });
 }
 
 /* Images to PDF */
@@ -1421,6 +1485,7 @@ function toolEdit() {
         try {
           const r = await renderPage(js, n, { width: Math.min(1600, Math.max(700, stage.parentElement.clientWidth * (window.devicePixelRatio || 1))) });
           cache.set(n, { canvas: r.canvas, url: r.canvas.toDataURL('image/jpeg', 0.85), w: r.width, h: r.height });
+          for (const k of cache.keys()) if (cache.size > 6 && k !== n) cache.delete(k); // keep memory low on phones
         } finally { busy(false); }
       }
       const c = cache.get(n); vw = c.w; vh = c.h; stageImg.src = c.url;
@@ -3034,7 +3099,7 @@ function toolCompare() {
     const cache = new Map();
     const pageImg = async (js, n, key) => {
       if (n > js.numPages) return null;
-      if (!cache.has(key + n)) { const r = await renderPage(js, n, { width: 1000 }); cache.set(key + n, { canvas: r.canvas, url: r.canvas.toDataURL('image/jpeg', 0.85) }); }
+      if (!cache.has(key + n)) { const r = await renderPage(js, n, { width: 1000 }); cache.set(key + n, { canvas: r.canvas, url: r.canvas.toDataURL('image/jpeg', 0.85) }); for (const k of cache.keys()) if (cache.size > 8 && !k.endsWith(String(n))) cache.delete(k); }
       return cache.get(key + n);
     };
     async function show(n) {
